@@ -24,7 +24,7 @@ EXCLUDE_DIRS = {
     "release",
 }
 
-EXCLUDE_SUFFIXES = {".exe", ".apk", ".bat", ".cmd", ".ps1", ".pyc", ".zip", ".tar.gz"}
+EXCLUDE_SUFFIXES = {".exe", ".apk", ".bat", ".cmd", ".ps1", ".pyc", ".zip", ".tar.gz", ".key", ".pem"}
 LF_SUFFIXES = {".sh", ".py", ".yml", ".yaml", ".txt", ".md", ".html", ".js", ".css", ".toml"}
 
 
@@ -34,7 +34,9 @@ def _should_skip(rel: Path) -> bool:
     name = rel.name
     if any(name.endswith(suf) for suf in EXCLUDE_SUFFIXES):
         return True
-    if name == "launcher.py" or name.startswith("run_native") or name == "build_exe.py":
+    if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
+        return True
+    if name == "AGENTS.md" or name == "launcher.py" or name.startswith("run_native") or name == "build_exe.py":
         return True
     return False
 

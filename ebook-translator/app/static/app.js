@@ -469,11 +469,18 @@ function moveGlobalSlider() {
 
 function showView(name) {
   S.view = name;
-  $("viewWork").hidden = name !== "work";
-  $("viewTemplates").hidden = name !== "templates";
-  $("viewWeb").hidden = name !== "web";
-  if ($("viewPdfOcr")) $("viewPdfOcr").hidden = name !== "pdfocr";
-  $("viewConnect").hidden = name !== "connect";
+  const views = {work: "viewWork", templates: "viewTemplates", web: "viewWeb", pdfocr: "viewPdfOcr", connect: "viewConnect"};
+  Object.entries(views).forEach(([k, id]) => {
+    const el = $(id);
+    if (!el) return;
+    const active = k === name;
+    el.hidden = !active;
+    if (active) {
+      el.classList.remove("view-enter");
+      void el.offsetWidth;
+      el.classList.add("view-enter");
+    }
+  });
   $("navWork").classList.toggle("active", name === "work");
   $("navTemplates").classList.toggle("active", name === "templates");
   $("navWeb").classList.toggle("active", name === "web");
@@ -813,12 +820,29 @@ async function loadProjects() {
     " · " + p.note_links + " 注释链接 · " + esc(p.format_label || "EPUB") +
     "</div><button class='projdel mini' data-del='" + esc(p.book_id) + "' title='删除这个本地项目'>删除</button></div>").join("") : "<p class='hint'>暂无项目</p>";
   document.querySelectorAll(".proj").forEach((el) => el.addEventListener("click", async () => {
-    await selectBook(el.dataset.id);
-    if (window.matchMedia("(max-width:700px)").matches) {
-      const workspace = $("workspace");
-      if (workspace && !workspace.hidden) {
-        setTimeout(() => workspace.scrollIntoView({ block: "start", behavior: "smooth" }), 80);
+    const id = el.dataset.id;
+    if (!id || S.openingBookId) return;
+    S.openingBookId = id;
+    el.classList.add("is-opening");
+    let badge = el.querySelector(".proj-opening-hint");
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.className = "proj-opening-hint";
+      badge.innerHTML = "<span class='et-spin' aria-hidden='true'></span><span>正在打开…</span>";
+      el.appendChild(badge);
+    }
+    try {
+      await selectBook(id);
+      if (window.matchMedia("(max-width:700px)").matches) {
+        const workspace = $("workspace");
+        if (workspace && !workspace.hidden) {
+          setTimeout(() => workspace.scrollIntoView({ block: "start", behavior: "smooth" }), 80);
+        }
       }
+    } finally {
+      S.openingBookId = "";
+      el.classList.remove("is-opening");
+      if (badge) badge.remove();
     }
   }));
   document.querySelectorAll(".projdel").forEach((el) => el.addEventListener("click", (event) => {
@@ -3429,7 +3453,15 @@ function switchTermsPage(name) {
 function switchTab(name) {
   if (name !== "read" && typeof setAiReviewExpanded === "function") setAiReviewExpanded(false);
   document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === name));
-  ["source", "settings", "read", "images", "export", "terms"].forEach((n) => { $("tab-" + n).hidden = n !== name; });
+  ["source", "settings", "read", "images", "export", "terms"].forEach((n) => {
+    const pane = $("tab-" + n);
+    pane.hidden = n !== name;
+    if (n === name) {
+      pane.classList.remove("view-enter");
+      void pane.offsetWidth;
+      pane.classList.add("view-enter");
+    }
+  });
   if (name === "source") loadSource();
   if (name === "images") loadImages(false);
   if (name === "export") { setReportPolling(true); loadCalibre(); loadExportLocation(); }
@@ -5821,7 +5853,8 @@ function bind() {
   if ($("ocrMode")) $("ocrMode").onchange = togglePdfOcrMode;
   if ($("btnOcrEstimate")) $("btnOcrEstimate").onclick = estimatePdfOcr;
   if ($("btnOcrStart")) $("btnOcrStart").onclick = startPdfOcr;
-  if ($("btnOcrCancel")) $("btnOcrCancel").onclick = cancelPdfOcr;
+  if ($("btnOcrResume")) $("btnOcrResume").onclick = () => resumePdfOcr();
+  if ($("btnOcrCancel")) $("btnOcrCancel").onclick = () => cancelPdfOcr();
   if ($("btnOcrRefresh")) $("btnOcrRefresh").onclick = () => loadPdfOcrStatus(true);
   if ($("btnOcrJobsRefresh")) $("btnOcrJobsRefresh").onclick = loadPdfOcrJobs;
   $("connProvider").onchange = () => onProviderChange(false);
@@ -7238,7 +7271,11 @@ async function loadPdfOcrStatus(refresh = false) {
     togglePdfOcrMode();
 
     const canRun = Boolean(r.available || r.vision_available);
-    if ($("btnOcrStart")) $("btnOcrStart").disabled = !canRun;
+    if ($("btnOcrStart")) {
+      $("btnOcrStart").dataset.ocrForceDisabled = canRun ? "0" : "1";
+      const curRunning = Boolean(_ocrJobId && _ocrJobsById[_ocrJobId] && _ocrJobsById[_ocrJobId].state === "running");
+      $("btnOcrStart").disabled = !canRun || curRunning;
+    }
 
     const doc = r.doctor || {};
     const localLine = r.available
@@ -7282,13 +7319,46 @@ async function estimatePdfOcr() {
   }
 }
 
-async function startPdfOcr() {
+function syncPdfOcrControls(job) {
+  const state = job ? String(job.state || "") : "";
+  const running = state === "running";
+  const resumable = ["cancelled", "interrupted", "failed"].includes(state);
+  const cancelling = Boolean(running && job && job.cancel_requested);
+  const cancelBtn = $("btnOcrCancel");
+  const resumeBtn = $("btnOcrResume");
+  const startBtn = $("btnOcrStart");
+
+  if (cancelBtn) {
+    cancelBtn.hidden = !running;
+    cancelBtn.disabled = cancelling;
+    cancelBtn.textContent = cancelling ? "正在取消…" : "取消识别";
+  }
+  if (resumeBtn) {
+    resumeBtn.hidden = !resumable;
+    resumeBtn.disabled = false;
+  }
+  if (startBtn) {
+    if (running) startBtn.disabled = true;
+    else if (startBtn.dataset.ocrForceDisabled !== "1") startBtn.disabled = false;
+  }
+}
+
+function startPdfOcrPolling() {
+  if (_ocrTimer) return;
+  _ocrTimer = setInterval(pollPdfOcrJob, 1200);
+}
+
+function stopPdfOcrPolling() {
   if (_ocrTimer) { clearInterval(_ocrTimer); _ocrTimer = null; }
+}
+
+async function startPdfOcr() {
   const pdfPath = await resolvePdfOcrPath("ocrOut");
   if (!pdfPath) {
     out("ocrOut", "<span class='warn'>请输入本机 PDF 路径或选择 PDF 文件</span>");
     return;
   }
+  stopPdfOcrPolling();
   const mode = $("ocrMode") ? $("ocrMode").value : "auto";
   const payload = {
     path: pdfPath,
@@ -7308,17 +7378,23 @@ async function startPdfOcr() {
     two_up: Boolean($("ocrTwoUp") && $("ocrTwoUp").checked),
   };
   try {
-    $("btnOcrStart").disabled = true;
-    if ($("btnOcrCancel")) $("btnOcrCancel").hidden = false;
+    if ($("btnOcrStart")) $("btnOcrStart").disabled = true;
+    if ($("btnOcrResume")) $("btnOcrResume").hidden = true;
+    if ($("btnOcrCancel")) {
+      $("btnOcrCancel").hidden = false;
+      $("btnOcrCancel").disabled = false;
+      $("btnOcrCancel").textContent = "取消识别";
+    }
     out("ocrOut", "正在启动 PDF 识别管线…");
     const job = await post("/api/pdf-ocr/start", payload);
     _ocrJobId = job.job_id;
+    _ocrJobsById[_ocrJobId] = job;
     renderPdfOcrJob(job);
-    _ocrTimer = setInterval(pollPdfOcrJob, 1200);
+    syncPdfOcrControls(job);
+    startPdfOcrPolling();
     loadPdfOcrJobs();
   } catch (e) {
-    $("btnOcrStart").disabled = false;
-    if ($("btnOcrCancel")) $("btnOcrCancel").hidden = true;
+    syncPdfOcrControls(_ocrJobsById[_ocrJobId] || null);
     out("ocrOut", "<span class='warn'>启动失败：" + esc(e.message) + "</span>");
   }
 }
@@ -7340,16 +7416,18 @@ async function pollPdfOcrJob() {
   _ocrPollInflight = true;
   try {
     const job = await api("/api/pdf-ocr/jobs/" + encodeURIComponent(_ocrJobId));
+    _ocrJobsById[job.job_id] = job;
     renderPdfOcrJob(job);
+    syncPdfOcrControls(job);
     if (["done", "failed", "cancelled", "interrupted"].includes(job.state)) {
-      if (_ocrTimer) { clearInterval(_ocrTimer); _ocrTimer = null; }
-      if ($("btnOcrStart")) $("btnOcrStart").disabled = false;
-      if ($("btnOcrCancel")) $("btnOcrCancel").hidden = true;
+      stopPdfOcrPolling();
       loadPdfOcrJobs();
       if (job.state === "done") {
         out("ocrOut", "<span class='ok'>识别完成！</span>"
           + (job.book_id ? " 已自动导入工作台。" : " 可在右侧列表导入工作台或下载 EPUB。"));
         if (job.book_id) await loadProjects();
+      } else if (job.state === "cancelled" || job.state === "interrupted") {
+        out("ocrOut", "<span class='warn'>" + esc(job.message || "识别已暂停/中断") + "，可点击「继续识别」从断点续跑。</span>");
       } else {
         out("ocrOut", "<span class='warn'>" + esc(job.message || job.state) + "</span>");
       }
@@ -7358,14 +7436,73 @@ async function pollPdfOcrJob() {
   finally { _ocrPollInflight = false; }
 }
 
-async function cancelPdfOcr() {
-  if (!_ocrJobId) return;
+async function cancelPdfOcr(jobId) {
+  const targetId = (typeof jobId === "string" && jobId) ? jobId : _ocrJobId;
+  if (!targetId) return;
+  _ocrJobId = targetId;
+  const cached = _ocrJobsById[targetId];
+  if (cached) renderPdfOcrJob(cached);
   try {
-    await post("/api/pdf-ocr/jobs/" + encodeURIComponent(_ocrJobId) + "/cancel", {});
-    out("ocrOut", "正在取消识别…");
+    const res = await post("/api/pdf-ocr/jobs/" + encodeURIComponent(targetId) + "/cancel", {});
+    if (res && res.state === "cancelled") {
+      stopPdfOcrPolling();
+      out("ocrOut", "<span class='warn'>已取消识别，可点击「继续识别」从断点续跑。</span>");
+    } else {
+      out("ocrOut", "正在取消识别…");
+      if ($("btnOcrCancel")) {
+        $("btnOcrCancel").hidden = false;
+        $("btnOcrCancel").disabled = true;
+        $("btnOcrCancel").textContent = "正在取消…";
+      }
+      startPdfOcrPolling();
+    }
+    loadPdfOcrJobs();
   } catch (e) {
     out("ocrOut", "<span class='warn'>取消失败：" + esc(e.message) + "</span>");
   }
+}
+
+async function resumePdfOcr(jobId) {
+  const targetId = (typeof jobId === "string" && jobId) ? jobId : _ocrJobId;
+  if (!targetId) return;
+  stopPdfOcrPolling();
+  const resumeBtn = $("btnOcrResume");
+  if (resumeBtn) resumeBtn.disabled = true;
+  try {
+    out("ocrOut", "正在从断点/检查点恢复识别…");
+    const job = await post("/api/pdf-ocr/jobs/" + encodeURIComponent(targetId) + "/resume", {});
+    _ocrJobId = job.job_id || targetId;
+    _ocrJobsById[_ocrJobId] = job;
+    renderPdfOcrJob(job);
+    syncPdfOcrControls(job);
+    startPdfOcrPolling();
+    loadPdfOcrJobs();
+  } catch (e) {
+    if (resumeBtn) resumeBtn.disabled = false;
+    syncPdfOcrControls(_ocrJobsById[targetId] || null);
+    out("ocrOut", "<span class='warn'>续跑失败：" + esc(e.message) + "</span>");
+  }
+}
+
+function monitorPdfOcrJob(jobId) {
+  if (!jobId) return;
+  _ocrJobId = jobId;
+  const j = _ocrJobsById[jobId];
+  if (j) renderPdfOcrJob(j);
+  if ($("ocrProgressPanel")) $("ocrProgressPanel").hidden = false;
+  syncPdfOcrControls(j || { state: "running" });
+  if (!j || j.state === "running") {
+    startPdfOcrPolling();
+    out("ocrOut", "正在监控任务：《" + esc((j && j.title) || jobId) + "》");
+  } else {
+    stopPdfOcrPolling();
+    if (["cancelled", "interrupted", "failed"].includes(j.state)) {
+      out("ocrOut", "<span class='warn'>" + esc(j.message || j.state) + "，可点击「继续识别」续跑。</span>");
+    }
+  }
+  loadPdfOcrJobs();
+  const panel = $("ocrProgressPanel");
+  if (panel && panel.scrollIntoView) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 async function importPdfOcrJob(jobId) {
@@ -7381,32 +7518,226 @@ async function importPdfOcrJob(jobId) {
   }
 }
 
+let _ocrJobsById = {};
+let _selectedOcrJobId = "";
+
+function openPdfOcrJobModal(jobId) {
+  const j = _ocrJobsById[jobId];
+  const modal = $("ocrJobModal");
+  if (!j || !modal) return;
+  _selectedOcrJobId = jobId;
+  document.querySelectorAll("#ocrJobsList .ocr-job-card").forEach((el) =>
+    el.classList.toggle("selected", el.dataset.jobId === jobId));
+  const title = j.title || j.job_id;
+  const fileName = (title || "ebook").replace(/[\\/:*?"<>|]+/g, "_") + ".epub";
+  const dlUrl = "/api/pdf-ocr/jobs/" + encodeURIComponent(jobId) + "/download";
+  const done = j.state === "done";
+  const running = j.state === "running";
+  const resumable = ["cancelled", "interrupted", "failed"].includes(j.state);
+  const badgeEl = $("ocrJobModalBadge");
+  if (badgeEl) {
+    badgeEl.textContent = done ? "EPUB" : running ? "运行中" : j.state === "cancelled" ? "已取消" : j.state === "interrupted" ? "已中断" : "失败";
+  }
+  if ($("ocrJobModalTitle")) {
+    $("ocrJobModalTitle").textContent = done ? "已选中电子书" : running ? "识别任务运行中" : "未完成的识别任务";
+  }
+  if ($("ocrJobModalName")) $("ocrJobModalName").textContent = title;
+  const stats = (j.stats && j.stats.structure) || {};
+  if ($("ocrJobModalDesc")) {
+    if (done) {
+      $("ocrJobModalDesc").textContent = stats.paragraphs
+        ? ("共 " + stats.paragraphs + " 段" + (stats.notes ? (" · " + stats.notes + " 注释") : "") + "，请选择操作：")
+        : "请选择要对这本识别后的电子书执行的操作：";
+    } else {
+      $("ocrJobModalDesc").textContent = (j.progress || 0) + "% · " + (j.message || "请选择操作：");
+    }
+  }
+  const btnImport = $("ocrJobBtnImport");
+  const btnOpenWith = $("ocrJobBtnOpenWith");
+  const btnFolder = $("ocrJobBtnFolder");
+  const btnCancel = $("ocrJobBtnCancel");
+  const btnResume = $("ocrJobBtnResume");
+  const btnMonitor = $("ocrJobBtnMonitor");
+  const btnStop = $("ocrJobBtnStop");
+
+  if (btnImport) btnImport.hidden = !done;
+  if (btnOpenWith) btnOpenWith.hidden = !done;
+  if (btnFolder) btnFolder.hidden = !done;
+  if (btnResume) btnResume.hidden = !resumable;
+  if (btnMonitor) btnMonitor.hidden = !(running || resumable);
+  if (btnStop) btnStop.hidden = !running;
+
+  const importTitle = btnImport ? btnImport.querySelector(".incoming-btn-title") : null;
+  if (btnImport) {
+    btnImport.disabled = false;
+    if (importTitle) importTitle.textContent = j.book_id ? "在工作台打开" : "导入工作台";
+  }
+  const close = () => { modal.hidden = true; };
+  modal.onclick = (e) => { if (e.target === modal && (!btnImport || !btnImport.disabled)) close(); };
+  if (btnCancel) btnCancel.onclick = close;
+  if (btnResume) {
+    btnResume.onclick = async () => {
+      close();
+      await resumePdfOcr(jobId);
+    };
+  }
+  if (btnMonitor) {
+    btnMonitor.onclick = () => {
+      close();
+      monitorPdfOcrJob(jobId);
+    };
+  }
+  if (btnStop) {
+    btnStop.onclick = async () => {
+      close();
+      await cancelPdfOcr(jobId);
+    };
+  }
+  if (btnImport) {
+    btnImport.onclick = async () => {
+      if (btnImport.disabled) return;
+      btnImport.disabled = true;
+      if (importTitle) importTitle.innerHTML = "<span class='et-spin' style='vertical-align:-2px;margin-right:6px'></span>正在进入工作台…";
+      try {
+        await importPdfOcrJob(jobId);
+        close();
+      } finally {
+        btnImport.disabled = false;
+        if (importTitle) importTitle.textContent = j.book_id ? "在工作台打开" : "导入工作台";
+      }
+    };
+  }
+  if (btnOpenWith) {
+    btnOpenWith.onclick = async () => {
+      close();
+      try {
+        const res = await post("/api/pdf-ocr/jobs/" + encodeURIComponent(jobId) + "/open", { mode: "file" });
+        if (!res.ok) alert(res.error || "当前环境不支持直接拉起外部应用");
+      } catch (e) {
+        window.location.href = dlUrl;
+      }
+    };
+  }
+  if (btnFolder) {
+    btnFolder.onclick = async () => {
+      close();
+      try {
+        const res = await post("/api/pdf-ocr/jobs/" + encodeURIComponent(jobId) + "/open", { mode: "folder" });
+        if (!res.ok) {
+          const a = document.createElement("a");
+          a.href = dlUrl;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+      } catch (e) {
+        window.location.href = dlUrl;
+      }
+    };
+  }
+  modal.hidden = false;
+}
+
 async function loadPdfOcrJobs() {
   const box = $("ocrJobsList");
   if (!box) return;
   try {
     const r = await api("/api/pdf-ocr/jobs");
     const items = r.items || [];
+    _ocrJobsById = {};
     if (!items.length) {
       box.innerHTML = "<p class='hint'>暂无识别记录</p>";
+      syncPdfOcrControls(null);
       return;
     }
+    items.forEach((j) => { _ocrJobsById[j.job_id] = j; });
+
+    const runningJobs = items.filter((j) => j.state === "running");
+    const current = _ocrJobId ? _ocrJobsById[_ocrJobId] : null;
+    let activeJob = null;
+    if (current && current.state === "running") {
+      activeJob = current;
+    } else if (runningJobs.length) {
+      activeJob = runningJobs[0];
+      _ocrJobId = activeJob.job_id;
+    }
+
+    if (activeJob) {
+      renderPdfOcrJob(activeJob);
+      syncPdfOcrControls(activeJob);
+      startPdfOcrPolling();
+    } else {
+      stopPdfOcrPolling();
+      const target = current || items[0];
+      if (target && ["cancelled", "interrupted", "failed"].includes(target.state)) {
+        _ocrJobId = target.job_id;
+        renderPdfOcrJob(target);
+        syncPdfOcrControls(target);
+      } else if (current && current.state === "done") {
+        renderPdfOcrJob(current);
+        syncPdfOcrControls(current);
+      } else {
+        syncPdfOcrControls(null);
+      }
+    }
+
+    const stateLabel = (j) => {
+      if (j.state === "done") return "<span class='ok'>已完成</span>";
+      if (j.state === "running") {
+        return j.cancel_requested
+          ? "<span class='warn'>正在取消 " + (j.progress || 0) + "%</span>"
+          : "<span class='tag'>识别中 " + (j.progress || 0) + "%</span>";
+      }
+      if (j.state === "cancelled") return "<span class='warn'>已取消</span>";
+      if (j.state === "interrupted") return "<span class='warn'>已中断</span>";
+      if (j.state === "failed") return "<span class='warn'>失败</span>";
+      return "<span class='warn'>" + esc(j.state) + "</span>";
+    };
+
     box.innerHTML = items.map((j) => {
-      const st = j.state === "done" ? "<span class='ok'>已完成</span>"
-        : j.state === "running" ? "<span class='tag'>识别中 " + (j.progress || 0) + "%</span>"
-        : "<span class='warn'>" + esc(j.state) + "</span>";
+      const done = j.state === "done";
+      const running = j.state === "running";
+      const resumable = ["cancelled", "interrupted", "failed"].includes(j.state);
+      const st = stateLabel(j);
       const stats = (j.stats && j.stats.structure) || {};
       const meta = stats.paragraphs ? (" · " + stats.paragraphs + " 段 · " + (stats.notes || 0) + " 注释") : "";
-      const actions = j.state === "done"
-        ? ("<div class='row' style='margin-top:8px'>"
-           + "<button class='mini' onclick=\"importPdfOcrJob('" + esc(j.job_id) + "')\">"
-           + (j.book_id ? "在工作台打开" : "导入工作台") + "</button>"
-           + "<a class='mini' href='/api/pdf-ocr/jobs/" + encodeURIComponent(j.job_id) + "/download'>下载 EPUB</a>"
-           + "</div>")
-        : "";
-      return "<div class='card'><div><b>" + esc(j.title || j.job_id) + "</b> " + st + esc(meta) + "</div>"
+      const isActive = running && _ocrJobId === j.job_id;
+      const sel = ((done && _selectedOcrJobId === j.job_id) || isActive || (resumable && _ocrJobId === j.job_id)) ? " selected" : "";
+      const cardClass = "card ocr-job-card" + sel;
+
+      let onclickAttr = "";
+      if (done || resumable) onclickAttr = " onclick=\"openPdfOcrJobModal('" + esc(j.job_id) + "')\"";
+      else if (running) onclickAttr = " onclick=\"monitorPdfOcrJob('" + esc(j.job_id) + "')\"";
+
+      let actions = "";
+      if (running) {
+        actions = "<div class='ocr-job-actions' style='display:flex;gap:8px;flex-wrap:wrap;margin-top:8px'>"
+          + "<button class='btn' style='padding:4px 10px;font-size:12px' type='button' onclick=\"event.stopPropagation();monitorPdfOcrJob('" + esc(j.job_id) + "')\">"
+          + (isActive ? "正在监控" : "切换监控") + "</button>"
+          + "<button class='btn danger' style='padding:4px 10px;font-size:12px' type='button'"
+          + (j.cancel_requested ? " disabled" : "")
+          + " onclick=\"event.stopPropagation();cancelPdfOcr('" + esc(j.job_id) + "')\">"
+          + (j.cancel_requested ? "正在取消…" : "取消识别") + "</button>"
+          + "</div>";
+      } else if (resumable) {
+        actions = "<div class='ocr-job-actions' style='display:flex;gap:8px;flex-wrap:wrap;margin-top:8px'>"
+          + "<button class='btn primary' style='padding:4px 10px;font-size:12px' type='button' onclick=\"event.stopPropagation();resumePdfOcr('" + esc(j.job_id) + "')\">继续识别</button>"
+          + "</div>";
+      }
+
+      const hint = done
+        ? "<div class='ocr-job-hint'>点击选中：导入工作台或选择打开方式 →</div>"
+        : running
+          ? "<div class='ocr-job-hint'>点击卡片切换监控进度，或直接取消识别</div>"
+          : resumable
+            ? "<div class='ocr-job-hint'>点击卡片查看操作弹窗，或直接继续识别</div>"
+            : "";
+
+      return "<div class='" + cardClass + "' data-job-id='" + esc(j.job_id) + "'" + onclickAttr + ">"
+        + "<div><b>" + esc(j.title || j.job_id) + "</b> " + st + esc(meta) + "</div>"
         + "<div class='hint'>" + esc(j.message || "") + " · " + esc(j.started_at || "") + "</div>"
-        + actions + "</div>";
+        + hint + actions + "</div>";
     }).join("");
   } catch (e) {
     box.innerHTML = "<p class='warn'>加载记录失败：" + esc(e.message) + "</p>";

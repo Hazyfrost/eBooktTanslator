@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime
 from typing import Any, Callable
 
@@ -220,9 +221,12 @@ def _web(term: str, timeout: float) -> dict[str, Any] | None:
             "evidence": str(evidence)[:200]}
 
 
+_RUN_FLAGS = threading.local()
+
+
 def resolve(term: str, book_id: str, settings: TranslationSettings,
             ms: Manuscript | None = None, adapter: Any = None,
-            timeout: float = 6.0) -> dict[str, Any]:
+            timeout: float = 4.0) -> dict[str, Any]:
     """Resolve one term through the required ladder; never raises."""
     source = str(term or "").strip()
     row: dict[str, Any] = {"source": source, "target": "", "origin": "none",
@@ -242,7 +246,14 @@ def resolve(term: str, book_id: str, settings: TranslationSettings,
     cached = (load_cache(book_id).get("terms") or {}).get(_norm(source))
     if isinstance(cached, dict):
         return {**cached, "source": cached.get("source") or source}
-    for fn, label in ((_dictionary, "dictionary"), (_wiki, "wikipedia"), (_web, "web")):
+    wiki_ok = bool(getattr(_RUN_FLAGS, "wiki_ok", True))
+    web_ok = bool(getattr(_RUN_FLAGS, "web_ok", True))
+    checks: list[tuple[Any, str]] = [(_dictionary, "dictionary")]
+    if wiki_ok:
+        checks.append((_wiki, "wikipedia"))
+    if web_ok:
+        checks.append((_web, "web"))
+    for fn, _label in checks:
         if fn is _dictionary:
             found = fn(source, adapter, timeout)
         else:
@@ -258,7 +269,8 @@ def resolve(term: str, book_id: str, settings: TranslationSettings,
 def ensure(book_id: str, ms: Manuscript, settings: TranslationSettings,
            adapter: Any = None, progress: Callable[[str], None] | None = None,
            cancel: Callable[[], bool] | None = None,
-           limit: int = MAX_CANDIDATES) -> dict[str, Any]:
+           limit: int = MAX_CANDIDATES,
+           budget_sec: float = 10.0) -> dict[str, Any]:
     """Resolve new candidates for this book and persist the cache."""
     data = load_cache(book_id)
     terms = data.setdefault("terms", {})
@@ -271,25 +283,44 @@ def ensure(book_id: str, ms: Manuscript, settings: TranslationSettings,
     if adapter is None or getattr(adapter, "name", "") == "mock":
         stats["skipped"] = True
         return stats
-    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="termref") as pool:
-        futures = {pool.submit(resolve, term, book_id, settings, ms, adapter): term
-                   for term in todo}
-        for future in as_completed(futures):
-            term = futures[future]
-            try:
-                row = future.result()
-            except Exception:
-                continue
-            terms[_norm(term)] = row
-            origin = str(row.get("origin") or "none")
-            if origin in stats:
-                stats[origin] += 1
-            if row.get("target"):
-                stats["resolved"] += 1
-            if progress:
-                progress(f"术语参考：{term} → {row.get('target') or '未找到'}")
-            if cancel and cancel():
-                break
+    web_ok = bool(getattr(settings, "names_web_fallback", False))
+    wiki_ok = names.probe_wiki(1.2)
+
+    def _run_one(term: str) -> dict[str, Any]:
+        _RUN_FLAGS.wiki_ok = wiki_ok
+        _RUN_FLAGS.web_ok = web_ok
+        try:
+            return resolve(term, book_id, settings, ms, adapter)
+        finally:
+            _RUN_FLAGS.wiki_ok = True
+            _RUN_FLAGS.web_ok = True
+
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="termref")
+    futures = {pool.submit(_run_one, term): term for term in todo}
+    done, not_done = wait_futures(futures, timeout=max(2.0, float(budget_sec or 10.0)))
+    for future in done:
+        term = futures[future]
+        try:
+            row = future.result()
+        except Exception:
+            continue
+        terms[_norm(term)] = row
+        origin = str(row.get("origin") or "none")
+        if origin in stats:
+            stats[origin] += 1
+        if row.get("target"):
+            stats["resolved"] += 1
+        if progress:
+            progress(f"术语参考：{term} → {row.get('target') or '未找到'}")
+        if cancel and cancel():
+            break
+    for future in not_done:
+        future.cancel()
+        term = futures[future]
+        terms.setdefault(_norm(term), {"source": term, "target": "", "origin": "none",
+                                       "confidence": "", "evidence": "", "at": _now()})
+        stats["none"] += 1
+    pool.shutdown(wait=False, cancel_futures=True)
     data["version"] = int(data.get("version", 0) or 0) + 1
     save_cache(book_id, data)
     return stats

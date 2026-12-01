@@ -365,7 +365,12 @@ def run_vision_ocr(
     cached = _load_checkpoint(wal_path)
     results: dict[int, str] = {i: cached[i] for i in indices if i in cached}
 
+    def _check_cancel() -> None:
+        if cancel and cancel():
+            raise RuntimeError("CANCELLED")
+
     # 1. Text-layer bypass (0 token) on desktop
+    _check_cancel()
     remaining = [i for i in indices if i not in results]
     if prefer_text_layer and not is_mobile and remaining:
         extracted = _desktop_extract_text(src, remaining)
@@ -373,6 +378,7 @@ def run_vision_ocr(
             results[idx] = txt
             _append_checkpoint(wal_path, idx, txt)
         remaining = [i for i in remaining if i not in results]
+    _check_cancel()
 
     if progress:
         progress("预处理与文字层分流", len(results), len(indices),
@@ -381,8 +387,7 @@ def run_vision_ocr(
     # 2. Render + crop + grayscale + compress remaining pages
     rendered: list[tuple[int, bytes]] = []
     for pos, idx in enumerate(remaining):
-        if cancel and cancel():
-            raise RuntimeError("CANCELLED")
+        _check_cancel()
         img = _android_render_page(src, idx, max_side) if is_mobile else _desktop_render_page(src, idx, max_side)
         if not img:
             results[idx] = ""
@@ -421,8 +426,7 @@ def run_vision_ocr(
 
     def do_task(item: tuple[list[int], bytes, str, str]) -> None:
         nonlocal done_pages, tokens_in, tokens_out
-        if cancel and cancel():
-            raise RuntimeError("CANCELLED")
+        _check_cancel()
         idxs, img_bytes, sys_p, user_p = item
         res = adapter.complete_vision(sys_p, user_p, img_bytes, "image/jpeg", "pdf_ocr")
         payload = res.payload if isinstance(res.payload, dict) else {}
@@ -450,14 +454,66 @@ def run_vision_ocr(
 
     if tasks:
         workers = max(1, min(6, int(concurrency or 3)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(do_task, t) for t in tasks]
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futs: list[Any] = []
+        stop_event = threading.Event()
+
+        def _abort_pool() -> None:
+            abort = getattr(adapter, "abort", None)
+            if callable(abort):
+                try:
+                    abort()
+                except Exception:
+                    pass
+            for f in futs:
+                try:
+                    f.cancel()
+                except Exception:
+                    pass
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                pool.shutdown(wait=False)
+
+        if cancel is not None:
+            def _watcher() -> None:
+                while not stop_event.wait(0.1):
+                    if cancel():
+                        _abort_pool()
+                        return
+
+            threading.Thread(target=_watcher, name="pdf-ocr-cancel-watch", daemon=True).start()
+
+        try:
+            futs.extend(pool.submit(do_task, t) for t in tasks)
             for fut in as_completed(futs):
                 if cancel and cancel():
+                    _abort_pool()
                     raise RuntimeError("CANCELLED")
-                fut.result()
+                try:
+                    fut.result()
+                except llm.LLMCancelled as exc:
+                    _abort_pool()
+                    raise RuntimeError("CANCELLED") from exc
+                except RuntimeError as exc:
+                    if str(exc) == "CANCELLED":
+                        _abort_pool()
+                    raise
+        except BaseException:
+            _abort_pool()
+            raise
+        finally:
+            stop_event.set()
+            if cancel and cancel():
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    pool.shutdown(wait=False)
+            else:
+                pool.shutdown(wait=True)
 
     # 5. Build EPUB 3 locally (0 token)
+    _check_cancel()
     if progress:
         progress("生成 EPUB 3", len(indices), len(indices), "正在合并跨页段落并构建 EPUB…")
     ordered = [(idx, results.get(idx, "")) for idx in indices]

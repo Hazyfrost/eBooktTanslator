@@ -60,6 +60,8 @@ _lock = threading.Lock()
 # holding every converted book in memory (Android has a tighter heap).
 _PIPE_CACHE: dict[str, tuple[tuple[int, int, int], Pipeline]] = {}
 _PIPE_CACHE_MAX = max(1, int(os.environ.get("ET_PIPE_CACHE", "2") or 2))
+_PIPE_BOOK_LOCKS: dict[str, threading.Lock] = {}
+_CHAR_COUNT_CACHE: dict[str, tuple[tuple[int, int, int], tuple[int, int]]] = {}
 
 TERMINAL_STATES = {"done", "done_with_errors", "failed", "budget_stopped",
                    "cancelled", "quota_stopped", "rate_limited"}
@@ -97,15 +99,24 @@ def _pipe(book_id: str) -> Pipeline:
         hit = _PIPE_CACHE.get(book_id)
         if hit is not None and hit[0] == stamp:
             return hit[1]
-    try:
-        pipe = Pipeline(book_id)
-    except LLMError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    with _lock:
-        _PIPE_CACHE[book_id] = (stamp, pipe)
-        while len(_PIPE_CACHE) > _PIPE_CACHE_MAX:
-            _PIPE_CACHE.pop(next(iter(_PIPE_CACHE)))
-    return pipe
+        book_lock = _PIPE_BOOK_LOCKS.setdefault(book_id, threading.Lock())
+    # Serialize cold construction per book so parallel UI requests (?limit=0
+    # and /settings) share one parse instead of parsing manuscript.json twice.
+    with book_lock:
+        stamp = _book_stamp(book_id)
+        with _lock:
+            hit = _PIPE_CACHE.get(book_id)
+            if hit is not None and hit[0] == stamp:
+                return hit[1]
+        try:
+            pipe = Pipeline(book_id)
+        except LLMError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        with _lock:
+            _PIPE_CACHE[book_id] = (stamp, pipe)
+            while len(_PIPE_CACHE) > _PIPE_CACHE_MAX:
+                _PIPE_CACHE.pop(next(iter(_PIPE_CACHE)))
+        return pipe
 
 
 def _forget_pipe(book_id: str) -> None:
@@ -968,8 +979,27 @@ def _task_char_counts(book_id: str) -> tuple[int, int]:
             if unit.translation is not None or unit.status == "blank":
                 done += chars
         return total, done
-    data = store.read_json(store.p_manuscript(book_id), {})
-    return store.manuscript_char_counts(data)
+    stamp = _book_stamp(book_id)
+    with _lock:
+        cached = _CHAR_COUNT_CACHE.get(book_id)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        hit = _PIPE_CACHE.get(book_id)
+        ms = hit[1].ms if (hit is not None and hit[0] == stamp) else None
+    if ms is not None:
+        total = done = 0
+        for unit in ms.all_units():
+            chars = sum(store.text_char_count(slot.original) for slot in (unit.slots or []))
+            total += chars
+            if unit.translation is not None or unit.status == "blank":
+                done += chars
+        res = (total, done)
+    else:
+        data = store.read_json(store.p_manuscript(book_id), {})
+        res = store.manuscript_char_counts(data)
+    with _lock:
+        _CHAR_COUNT_CACHE[book_id] = (stamp, res)
+    return res
 
 
 @app.get("/api/books/{book_id}/task")
@@ -2565,6 +2595,16 @@ def pdf_ocr_cancel(job_id: str) -> dict[str, Any]:
         raise HTTPException(404, str(exc)) from exc
 
 
+@app.post("/api/pdf-ocr/jobs/{job_id}/resume")
+def pdf_ocr_resume(job_id: str) -> dict[str, Any]:
+    try:
+        return pdf_ocr.resume_job(job_id, import_fn=import_book)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @app.post("/api/pdf-ocr/jobs/{job_id}/import")
 def pdf_ocr_import(job_id: str) -> dict[str, Any]:
     try:
@@ -2578,6 +2618,32 @@ def pdf_ocr_import(job_id: str) -> dict[str, Any]:
     job["book_id"] = ms.book_id
     pdf_ocr._save_job(job)
     return {"ok": True, "book_id": ms.book_id, "report": rep}
+
+
+@app.post("/api/pdf-ocr/jobs/{job_id}/open")
+def pdf_ocr_open(job_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        job = pdf_ocr.get_job(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    epub = Path(str(job.get("epub_path") or ""))
+    if not epub.is_file():
+        raise HTTPException(404, "EPUB 文件不存在")
+    mode = str((payload or {}).get("mode", "folder") or "folder").strip()
+    try:
+        if mode == "file":
+            if sys.platform == "win32":
+                os.startfile(str(epub))
+            else:
+                system_open.open_folder(epub, select=True)
+        else:
+            system_open.open_folder(epub, select=True)
+        return {"ok": True, "opened": True, "path": str(epub), "folder": str(epub.parent)}
+    except OSError as exc:
+        return {
+            "ok": False, "opened": False, "path": str(epub), "folder": str(epub.parent),
+            "error": f"当前运行环境不允许直接打开（{exc}）",
+        }
 
 
 @app.get("/api/pdf-ocr/jobs/{job_id}/download")

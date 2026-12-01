@@ -176,9 +176,38 @@ code{background:var(--surface-muted);padding:2px 5px;border-radius:4px;font-size
 .unit .zh{font-size:13px;line-height:1.5}
 .unit .badge{font-size:11px;color:var(--warn);margin-left:6px}
 .projects{display:flex;flex-direction:column;gap:6px}
-.proj{border:1px solid var(--line);border-radius:8px;padding:9px;cursor:pointer;font-size:13px}
+.proj{border:1px solid var(--line);border-radius:8px;padding:9px;cursor:pointer;font-size:13px;
+  transition:transform .14s ease,border-color .16s ease,background .16s ease}
 .proj:hover{border-color:var(--accent)}
+.proj:active{transform:scale(.99)}
 .proj.active{background:var(--accent-soft);border-color:var(--accent)}
+.proj.is-opening{background:var(--accent-soft);border-color:var(--accent);opacity:.88;pointer-events:none}
+.proj-opening-hint{display:inline-flex;align-items:center;gap:6px;margin-top:4px;font-size:11.5px;color:var(--accent);font-weight:600}
+.et-spin{display:inline-block;width:12px;height:12px;border-radius:50%;
+  border:2px solid var(--accent-border);border-top-color:var(--accent);animation:etSpin .65s linear infinite}
+@keyframes etSpin{to{transform:rotate(360deg)}}
+@keyframes etViewFadeIn{from{opacity:.25}to{opacity:1}}
+.body.view-enter,.tabpane.view-enter{animation:etViewFadeIn .2s ease-out}
+.incoming-backdrop{z-index:10020;animation:etViewFadeIn .18s ease-out}
+.incoming-card{border-radius:18px;padding:20px 20px 16px}
+.incoming-head{display:flex;align-items:center;gap:12px;margin-bottom:10px}
+.incoming-badge{flex:0 0 auto;min-width:44px;height:44px;padding:0 10px;border-radius:12px;
+  display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;
+  color:var(--accent);background:var(--accent-soft);border:1px solid var(--accent-border)}
+.incoming-titles{min-width:0;flex:1}
+.incoming-titles h3{margin:0 0 2px;font-size:17px}
+.incoming-filename{font-size:13px;color:var(--muted);word-break:break-all;line-height:1.4}
+.incoming-desc{margin:4px 0 14px;font-size:13px;color:var(--muted)}
+.incoming-actions{display:flex;flex-direction:column;gap:9px}
+.incoming-btn{width:100%;min-height:46px;padding:10px 14px;border-radius:12px;
+  display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:2px;text-align:left}
+.incoming-btn-title{font-size:14.5px;font-weight:600}
+.incoming-btn-sub{font-size:11.5px;opacity:.82;font-weight:400}
+.incoming-actions > button:last-child{align-items:center;text-align:center;min-height:40px}
+.ocr-job-card{cursor:pointer;transition:transform .14s ease,border-color .18s ease,background .18s ease}
+.ocr-job-card:hover{border-color:var(--accent)}
+.ocr-job-card.selected{border-color:var(--accent);background:var(--accent-soft)}
+.ocr-job-hint{font-size:11.5px;color:var(--accent);margin-top:6px;font-weight:500}
 .proj .sub{font-size:11px;color:var(--muted)}
 @media(max-width:1000px){.body{flex-direction:column}.side{width:100%}.grid2,.readgrid{grid-template-columns:1fr}.imggrid{grid-template-columns:1fr 1fr}}
 

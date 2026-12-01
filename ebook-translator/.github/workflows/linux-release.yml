@@ -37,12 +37,7 @@ jobs:
           bash packaging/linux/build_appimage.sh
 
       - name: Create portable source archive
-        run: |
-          mkdir -p release
-          tar --exclude='.venv' --exclude='data' --exclude='build' --exclude='dist' \
-              --exclude='release' --exclude='mobile' --exclude='mobile-offline' \
-              --exclude='native_window' --exclude='__pycache__' --exclude='.git' \
-              -czf release/ebook-translator-linux-src.tar.gz .
+        run: .venv/bin/python scripts/pack_linux_bundle.py
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

@@ -27,40 +27,126 @@ PLACEHOLDER_RE = re.compile(r"⟦(\d+)⟧")
 
 
 def _recover_markers(unit: Any, text: str) -> tuple[str, bool]:
-    """Salvage a valid translation when the model drops slot markers.
+    """Salvage a valid translation when the model omits or drops optional slot markers.
 
-    A paragraph with exactly one translatable slot and locked tails (URLs,
-    footnote marks, whitespace) is unambiguous: the returned prose belongs in
-    that slot and the locked text must survive verbatim. Rebuilding the marker
-    string here preserves structure instead of failing the whole unit. Units
-    with several prose slots are never guessed at.
+    Handles:
+    1. Single unlocked slot + locked tails when text sits outside ``⟦n⟧``.
+    2. Single-slot unit whose leading ``⟦0⟧`` was omitted.
+    3. Multi-slot ascending marker subsequences (e.g. model omitted ``⟦0⟧`` at
+       index 0 or merged optional unlocked emphasis spans) while preserving
+       every locked slot verbatim and ensuring no prose is stranded in a locked slot.
     """
     if rules.validate_markers(unit, text):
         return text, False
     matches = list(PLACEHOLDER_RE.finditer(text or ""))
+    unlocked = [s for s in unit.slots if not s.locked]
+    if not unlocked:
+        return text, False
     if not matches:
+        if len(unit.slots) == 1 and not unit.slots[0].locked and (text or "").strip():
+            return f"⟦{unit.slots[0].index}⟧{text.strip()}", True
         return text, False
     indices = [int(m.group(1)) for m in matches]
-    if set(indices) != {s.index for s in unit.slots}:
+    expected = [s.index for s in unit.slots]
+    expected_set = set(expected)
+    if len(indices) != len(set(indices)) or not set(indices).issubset(expected_set):
         return text, False
+
     segments: dict[int, str] = {}
-    outside: list[str] = []
-    cursor = 0
+    leading = text[:matches[0].start()]
     for i, m in enumerate(matches):
-        outside.append(text[cursor:m.start()])
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         segments[int(m.group(1))] = text[m.end():end]
-        cursor = end
-    outside.append(text[cursor:])
-    loose = [chunk.strip() for chunk in outside if chunk.strip()]
-    unlocked = [s for s in unit.slots if not s.locked]
-    if len(unlocked) != 1:
+
+    # Single-unlocked-slot fast path (handles out-of-order marker tails like URLs).
+    if len(unlocked) == 1 and set(indices) == expected_set:
+        loose = [leading.strip()] if leading.strip() else []
+        prose = segments.get(unlocked[0].index, "").strip() or (loose[0] if loose else "")
+        if not prose or len(prose) > 4000:
+            return text, False
+        rebuilt = "".join(
+            f"⟦{s.index}⟧" + (prose if s.index == unlocked[0].index else s.original)
+            for s in unit.slots)
+        if rules.validate_markers(unit, rebuilt):
+            return rebuilt, True
         return text, False
-    prose = segments.get(unlocked[0].index, "").strip() or (loose[0] if loose else "")
-    if not prose or len(prose) > 4000:
+
+    # Multi-slot rescue: require locked slots to remain strictly in source order
+    # while allowing unlocked emphasis slots to be normalized cleanly.
+    locked_seen = [idx for idx in indices if idx in {s.index for s in unit.slots if s.locked}]
+    if locked_seen != sorted(locked_seen):
         return text, False
+    if indices != sorted(indices):
+        # If no locked slot is crossed out of order, place any unlocked slot text
+        # into ascending slot order; if all slots are unlocked, fold smoothly.
+        slot_by_idx_tmp = {s.index: s for s in unit.slots}
+        ordered_segments: dict[int, str] = {}
+        cur_locked_pos = -1
+        for m_idx in indices:
+            if slot_by_idx_tmp[m_idx].locked:
+                ordered_segments[m_idx] = segments[m_idx]
+                cur_locked_pos = m_idx
+            else:
+                # Attach to same index if after previous locked anchor, else merge
+                # into nearest missing unlocked slot in ascending order.
+                if m_idx > cur_locked_pos:
+                    ordered_segments[m_idx] = ordered_segments.get(m_idx, "") + segments[m_idx]
+                else:
+                    nxt = next((s.index for s in unit.slots
+                                if not s.locked and s.index > cur_locked_pos and s.index not in ordered_segments), None)
+                    if nxt is not None:
+                        ordered_segments[nxt] = ordered_segments.get(nxt, "") + segments[m_idx]
+                    else:
+                        return text, False
+        segments = ordered_segments
+        indices = sorted(segments.keys())
+
+    slot_by_idx = {s.index: s for s in unit.slots}
+    # Guard locked slots against containing unplaced Chinese prose.
+    for pos_in_unit, s in enumerate(unit.slots):
+        if not s.locked or s.index not in segments:
+            continue
+        seg_val = segments[s.index]
+        orig_stripped = s.original.strip()
+        # Strip exact locked content first to inspect anything leftover inside locked marker.
+        leftover = seg_val.replace(orig_stripped, "", 1) if orig_stripped else seg_val
+        if re.search(r"[\u4e00-\u9fff]", leftover):
+            # Only salvage if we can move leftover into an immediately following missing unlocked slot.
+            next_present = next((idx for idx in indices if idx > s.index), None)
+            target_u = next(
+                (cand.index for cand in unit.slots[pos_in_unit + 1:]
+                 if not cand.locked and cand.index not in segments
+                 and (next_present is None or cand.index < next_present)),
+                None,
+            )
+            if target_u is None:
+                return text, False
+            idx_orig = seg_val.find(orig_stripped) if orig_stripped else -1
+            if idx_orig < 0:
+                return text, False
+            trailing = seg_val[idx_orig + len(orig_stripped):]
+            if seg_val[:idx_orig].strip():
+                return text, False
+            segments[target_u] = trailing
+
+    if leading.strip():
+        first_idx = indices[0]
+        target_lead = next(
+            (s.index for s in unit.slots if s.index < first_idx and not s.locked),
+            None,
+        )
+        if target_lead is not None:
+            segments[target_lead] = leading + segments.get(target_lead, "")
+        elif not slot_by_idx[first_idx].locked:
+            segments[first_idx] = leading + segments.get(first_idx, "")
+        else:
+            return text, False
+
+    if not any(segments.get(s.index, "").strip() for s in unlocked):
+        return text, False
+
     rebuilt = "".join(
-        f"⟦{s.index}⟧" + (prose if s.index == unlocked[0].index else s.original)
+        f"⟦{s.index}⟧" + (s.original if s.locked else segments.get(s.index, ""))
         for s in unit.slots)
     if rules.validate_markers(unit, rebuilt):
         return rebuilt, True
@@ -1242,6 +1328,7 @@ class Pipeline:
                 # Fetch several groups at once, but ALWAYS commit in source
                 # order so first-occurrence person-name annotations remain
                 # deterministic and the manuscript cannot be reordered.
+                from collections import deque
                 from concurrent.futures import ThreadPoolExecutor
 
                 def make_pool(n: int) -> Any:
@@ -1252,69 +1339,72 @@ class Pipeline:
                 last_429 = self._rate_limit_events()
                 clean_batches = 0
                 base = 0
+                committed_since_adapt = 0
+                in_flight: deque[tuple[dict[str, Any], Any]] = deque()
+                window_cap = max(effective * 4, 24)
                 try:
                     idx = 0
-                    while idx < len(groups):
+                    while idx < len(groups) and len(in_flight) < window_cap:
+                        if (cancel and cancel()) or self._budget_reached(task["done"]):
+                            break
+                        g = groups[idx]
+                        idx += 1
+                        in_flight.append((g, pool.submit(self._fetch_group, g, False)))
+                    if in_flight:
+                        tick({"stage": "翻译正文", "model_role": "model",
+                              "current_unit": in_flight[0][0]["units"][0].unit_id,
+                              "message": f"并行翻译中（并发 {effective}，滑动窗口 {len(in_flight)} 组）"})
+
+                    while in_flight:
                         if cancel and cancel():
                             terminal = CANCELLED
                             break
                         if self._budget_reached(task["done"]):
                             terminal = BUDGET
                             break
-                        # Queue every group now: workers keep sending the next
-                        # paragraph even while an earlier response is slow.
-                        window = len(groups)
-                        batch = groups[idx:idx + window]
-                        first_unit = batch[0]["units"][0]
-                        tick({"stage": "翻译正文", "model_role": "model",
-                              "current_unit": first_unit.unit_id,
-                              "message": f"并行取回 {len(batch)} 组（并发 {effective}）"})
-                        futures = [(g, pool.submit(self._fetch_group, g, False))
-                                   for g in batch]
-                        for group, fut in futures:
-                            try:
-                                res = fut.result()
-                            except (LLMCancelled, LLMQuotaError) as exc:
-                                terminal = fatal(exc)
+                        group, fut = in_flight.popleft()
+                        try:
+                            res = fut.result()
+                        except (LLMCancelled, LLMQuotaError) as exc:
+                            terminal = fatal(exc)
+                            break
+                        except Exception as exc:
+                            group_failed(group, exc)
+                            base += len(group["units"])
+                            terminal = too_many_failures()
+                            if terminal:
                                 break
-                            except Exception as exc:
-                                group_failed(group, exc)
-                                base += len(group["units"])
-                                terminal = too_many_failures()
-                                if terminal:
-                                    break
-                                continue
+                        else:
                             terminal, base = commit_group(res, base)
                             if terminal:
                                 break
-                        if terminal:
-                            break
-                        idx += len(batch)
-                        # ---- adaptive 429 step-down / gentle recovery ----
-                        now_429 = self._rate_limit_events()
-                        changed = False
-                        if now_429 > last_429 and effective > 1:
-                            effective -= 1
-                            self._concurrency_drops += 1
-                            clean_batches = 0
-                            notice({"kind": "speed", "retry_in": 0,
-                                    "message": f"检测到 {now_429 - last_429} 次限流，"
-                                               f"并发已自动降到 {effective}；已取回译文不受影响"})
-                            changed = True
-                        elif now_429 == last_429:
-                            clean_batches += 1
-                            if clean_batches >= 8 and effective < concurrency:
-                                effective += 1
-                                self._concurrency_recoveries += 1
+                        committed_since_adapt += 1
+                        while idx < len(groups) and len(in_flight) < window_cap:
+                            if (cancel and cancel()) or self._budget_reached(task["done"]):
+                                break
+                            g = groups[idx]
+                            idx += 1
+                            in_flight.append((g, pool.submit(self._fetch_group, g, False)))
+                        if committed_since_adapt >= 24 or not in_flight:
+                            committed_since_adapt = 0
+                            # ---- adaptive 429 step-down / gentle recovery ----
+                            now_429 = self._rate_limit_events()
+                            if now_429 > last_429 and effective > 1:
+                                effective -= 1
+                                self._concurrency_drops += 1
                                 clean_batches = 0
-                                changed = True
-                        last_429 = now_429
-                        self._concurrency_effective = effective
-                        if changed:
-                            # Every future of this window has already resolved,
-                            # so swapping the pool cannot lose a translation.
-                            pool.shutdown(wait=False, cancel_futures=True)
-                            pool = make_pool(effective)
+                                notice({"kind": "speed", "retry_in": 0,
+                                        "message": f"检测到 {now_429 - last_429} 次限流，"
+                                                   f"并发已自动降到 {effective}；已取回译文不受影响"})
+                            elif now_429 == last_429:
+                                clean_batches += 1
+                                if clean_batches >= 8 and effective < concurrency:
+                                    effective += 1
+                                    self._concurrency_recoveries += 1
+                                    clean_batches = 0
+                            last_429 = now_429
+                            self._concurrency_effective = effective
+                            window_cap = max(effective * 4, 24)
                 finally:
                     pool.shutdown(wait=False, cancel_futures=True)
         finally:

@@ -1004,6 +1004,7 @@
         <label class="check"><input id="ocrAutoImport" type="checkbox" checked/> 识别完成后自动导入工作台</label>
         <div class="row wrap" style="margin-top:12px">
           <button id="btnOcrStart" class="btn primary">开始识别 PDF</button>
+          <button id="btnOcrResume" class="btn primary" type="button" hidden>继续识别</button>
           <button id="btnOcrCancel" class="btn danger" hidden>取消识别</button>
         </div>
         <div id="ocrOut" class="out"></div>
@@ -1155,6 +1156,45 @@
       <div class="modal-actions">
         <button id="appConfirmCancel" class="btn" type="button">取消</button>
         <button id="appConfirmOk" class="btn danger" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+  <div id="ocrJobModal" class="modal-backdrop incoming-backdrop" hidden>
+    <div class="modal-card incoming-card" role="dialog" aria-modal="true" aria-labelledby="ocrJobModalTitle">
+      <div class="incoming-head">
+        <span id="ocrJobModalBadge" class="incoming-badge">EPUB</span>
+        <div class="incoming-titles">
+          <h3 id="ocrJobModalTitle">已选中电子书</h3>
+          <div id="ocrJobModalName" class="incoming-filename"></div>
+        </div>
+      </div>
+      <p id="ocrJobModalDesc" class="incoming-desc">请选择后续操作：</p>
+      <div class="incoming-actions">
+        <button id="ocrJobBtnResume" class="btn primary incoming-btn" type="button" hidden>
+          <span class="incoming-btn-title">继续识别</span>
+          <small class="incoming-btn-sub">从上次断点或检查点续跑</small>
+        </button>
+        <button id="ocrJobBtnMonitor" class="btn incoming-btn" type="button" hidden>
+          <span class="incoming-btn-title">切换监控进度</span>
+          <small class="incoming-btn-sub">在上方进度条与日志区实时跟踪</small>
+        </button>
+        <button id="ocrJobBtnStop" class="btn danger incoming-btn" type="button" hidden>
+          <span class="incoming-btn-title">取消该识别任务</span>
+          <small class="incoming-btn-sub">安全中止当前识别并保留已完成页</small>
+        </button>
+        <button id="ocrJobBtnImport" class="btn primary incoming-btn" type="button">
+          <span class="incoming-btn-title">导入工作台</span>
+          <small class="incoming-btn-sub">进入本地项目开始翻译与审阅</small>
+        </button>
+        <button id="ocrJobBtnOpenWith" class="btn incoming-btn" type="button">
+          <span class="incoming-btn-title">用默认应用打开文件</span>
+          <small class="incoming-btn-sub">使用本机关联的 EPUB 阅读器打开</small>
+        </button>
+        <button id="ocrJobBtnFolder" class="btn incoming-btn" type="button">
+          <span class="incoming-btn-title">打开所在文件夹 / 下载</span>
+          <small class="incoming-btn-sub">在文件管理器中定位或另存 EPUB</small>
+        </button>
+        <button id="ocrJobBtnCancel" class="btn incoming-btn" type="button">取消</button>
       </div>
     </div>
   </div>

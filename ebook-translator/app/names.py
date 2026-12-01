@@ -905,31 +905,36 @@ def lookup(name: str, settings: Any, timeout: float = 4.0,
             "confidence": "high", "query_sec": round(time.monotonic() - started, 3),
         })
         return out
+    web_fallback = bool(getattr(settings, "names_web_fallback", False))
+    if not wiki_ok and not web_fallback:
+        out["query_sec"] = round(time.monotonic() - started, 3)
+        return _finalize(out, name)
     deadline = started + max(2.0, timeout) * 2.0
     attempts = 0
     try:
         with httpx.Client(trust_env=True, follow_redirects=True,
                           timeout=timeout,
                           headers={"User-Agent": WIKI_UA}) as client:
-            checks = (
-                ("enwiki", _try_enwiki),
-                ("wikidata", _try_wikidata),
-                ("zhwiki", _try_zhwiki),
-            )
-            for origin, fn in checks:
-                if time.monotonic() >= deadline:
-                    break
-                attempts += 1
-                try:
-                    hit = fn(client, name, timeout)
-                except Exception:
-                    hit = None
-                if hit:
-                    zh, status, evidence = hit
-                    out.update({"target": zh, "status": status, "origin": origin,
-                                "evidence": evidence, "confidence": "high"})
-                    break
-            if not out["target"] and bool(getattr(settings, "names_web_fallback", False)):
+            if wiki_ok:
+                checks = (
+                    ("enwiki", _try_enwiki),
+                    ("wikidata", _try_wikidata),
+                    ("zhwiki", _try_zhwiki),
+                )
+                for origin, fn in checks:
+                    if time.monotonic() >= deadline:
+                        break
+                    attempts += 1
+                    try:
+                        hit = fn(client, name, timeout)
+                    except Exception:
+                        hit = None
+                    if hit:
+                        zh, status, evidence = hit
+                        out.update({"target": zh, "status": status, "origin": origin,
+                                    "evidence": evidence, "confidence": "high"})
+                        break
+            if not out["target"] and web_fallback:
                 if time.monotonic() < deadline:
                     attempts += 1
                     try:

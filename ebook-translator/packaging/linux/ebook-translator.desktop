@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=电子书翻译台
+GenericName=Ebook Translator
+Comment=本地 AI 电子书翻译与 PDF 识别工作台
+Exec=ebook-translator
+Icon=ebook-translator
+Terminal=false
+Categories=Office;Education;Utility;

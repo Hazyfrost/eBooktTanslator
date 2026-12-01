@@ -1,0 +1,16 @@
+services:
+  ebook-translator:
+    build: .
+    container_name: ebook-translator
+    ports:
+      - "8765:8765"
+    environment:
+      - ET_HOST=0.0.0.0
+      - ET_PORT=8765
+      - ET_NO_BROWSER=1
+      - ET_DATA_DIR=/data
+      # 可选：挂载本地 pdf2epub 时取消注释
+      # - ET_PDF2EPUB_DIR=/opt/pdf2epub
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

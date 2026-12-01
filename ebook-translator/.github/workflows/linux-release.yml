@@ -1,0 +1,61 @@
+name: Linux Build & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  test-and-build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies & verify
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -m compileall -q app packaging/linux
+          .venv/bin/python scripts/verify_linux_compat.py
+          ET_LLM_MOCK=1 .venv/bin/python scripts/verify_pdf_ocr_modes.py
+
+      - name: Build AppImage
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfuse2 file desktop-file-utils
+          wget -q -O /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+          bash packaging/linux/build_appimage.sh
+
+      - name: Create portable source archive
+        run: |
+          mkdir -p release
+          tar --exclude='.venv' --exclude='data' --exclude='build' --exclude='dist' \
+              --exclude='release' --exclude='mobile' --exclude='mobile-offline' \
+              --exclude='native_window' --exclude='__pycache__' --exclude='.git' \
+              -czf release/ebook-translator-linux-src.tar.gz .
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebook-translator-linux
+          path: |
+            release/EbookTranslator-*.AppImage
+            release/ebook-translator-linux-src.tar.gz
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/EbookTranslator-*.AppImage
+            release/ebook-translator-linux-src.tar.gz

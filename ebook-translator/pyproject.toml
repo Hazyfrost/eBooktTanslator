@@ -1,0 +1,28 @@
+[project]
+name = "ebook-translator"
+version = "0.3.0"
+description = "Local ebook translation workbench: en/fr/de to Simplified Chinese, five native formats, text-PDF quality gate and optional Calibre-derived MOBI/AZW3 output"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110,<1.0",
+    "uvicorn[standard]>=0.27,<1.0",
+    "pydantic>=2.5,<3.0",
+    "lxml>=5.0,<6.0",
+    "httpx>=0.27,<1.0",
+    "python-multipart>=0.0.9",
+    "pymupdf>=1.24,<2",
+]
+
+[tool.pytest.ini_options]
+norecursedirs = [
+    ".git",
+    ".venv",
+    "build",
+    "dist",
+    "data",
+    "handoff",
+    "artifacts",
+    "mobile-offline/app/pip-target-*",
+    "mobile-offline/app/build",
+    "mobile-offline/.gradle",
+]

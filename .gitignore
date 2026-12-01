@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+ebook-translator/data/
+ebook-translator/release/
+ebook-translator/AGENTS.md

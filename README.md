@@ -4,6 +4,8 @@
 
 icon是用procreate画的。
 
+<img width="512" height="512" alt="icon" src="https://github.com/user-attachments/assets/9e81e4cd-e92f-476e-bdb8-f8366e082c95" />
+
 
 ## 仓库目录结构
 

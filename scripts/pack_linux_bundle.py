@@ -36,7 +36,7 @@ def _should_skip(rel: Path) -> bool:
         return True
     if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
         return True
-    if name == "AGENTS.md" or name == "launcher.py" or name.startswith("run_native") or name == "build_exe.py":
+    if name == "launcher.py" or name.startswith("run_native") or name == "build_exe.py":
         return True
     return False
 

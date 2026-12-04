@@ -1,0 +1,1230 @@
+<!DOCTYPE html>
+<html lang="zh-Hans" class="booting">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>电子书翻译台</title>
+<style>
+  html.booting{overflow:hidden}
+  #splash{position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(circle at 50% 44%,#fff 0%,#f5fafd 52%,#e9f2f8 100%);
+    opacity:1;transition:opacity .18s ease-in;pointer-events:auto}
+  #splash.leaving{opacity:0;pointer-events:none}
+  .splash-inner{display:flex;align-items:center;justify-content:center;will-change:transform,opacity}
+  .splash-art{width:min(315px,68vw);height:min(315px,68vw);display:block;border-radius:45px;
+    box-shadow:0 18px 42px rgba(70,118,145,.16);
+    animation:splash-pop .5s cubic-bezier(.2,1.35,.35,1) both;transform-origin:50% 58%}
+  .splash-art img{width:100%;height:100%;display:block;border-radius:45px}
+  #splash.loading .splash-inner{animation:splash-drift 2.4s ease-in-out .5s forwards}
+  #splash.leaving .splash-inner{animation:none;transform:translateY(110vh) scale(.98);opacity:0;
+    transition:transform .18s cubic-bezier(.4,0,1,1),opacity .18s ease-in}
+  @keyframes splash-pop{
+    0%{opacity:0;transform:scale(.72) translateY(22px)}
+    55%{opacity:1;transform:scale(1.06) translateY(-5px)}
+    80%{transform:scale(.99) translateY(1px)}
+    100%{opacity:1;transform:scale(1) translateY(0)}
+  }
+  @keyframes splash-drift{to{transform:translateY(14px)}}
+  @media(prefers-reduced-motion:reduce){
+    .splash-art{animation:none}
+    #splash.loading .splash-inner{animation:none}
+  }
+</style>
+<link rel="stylesheet" href="/static/style.css"/>
+</head>
+<body>
+<div id="splash" class="splash loading" role="presentation" aria-hidden="true">
+  <div class="splash-inner"><div class="splash-art"><img src="/static/splash.png" alt=""/></div></div>
+</div>
+<div class="shell">
+  <header class="top">
+    <img class="applogo" src="/static/app-icon.png?v=2" alt="电子书翻译台"/>
+    <div class="wincontrols" id="winControls" hidden>
+      <button id="winMin" type="button" title="最小化">—</button>
+      <button id="winMax" type="button" title="最大化">□</button>
+      <button id="winClose" type="button" title="关闭">×</button>
+    </div>
+    <div class="topcenter">
+      <div class="brand"><span class="dot"></span><h1>电子书翻译台</h1></div>
+      <div class="globaltabs">
+        <span class="gtab-slider" aria-hidden="true"></span>
+        <button id="navWork" class="gtab active">工作台</button>
+        <button id="navTemplates" class="gtab">模板</button>
+        <button id="navWeb" class="gtab">网页书导入</button>
+        <button id="navPdfOcr" class="gtab">识别 PDF</button>
+        <button id="navConnect" class="gtab">连接与模型</button>
+      </div>
+      <div class="topstatus" hidden>
+        <span id="statusWarn" class="statuswarn"></span>
+      </div>
+    </div>
+    <span id="saveState" class="savestate"></span>
+  </header>
+
+  <!-- ============ 工作台 ============ -->
+  <div class="body" id="viewWork">
+    <aside class="side">
+      <section class="panel">
+        <h2>导入文件</h2>
+        <label class="lbl" id="importPathLabel">本机文件绝对路径</label>
+        <div class="row" id="importPathRow"><input id="importPath" type="text" placeholder="C:\books\book.epub / .docx / .html / .txt / .md / .pdf / .mobi / .azw3"/><button id="btnImportPath" class="btn">导入</button></div>
+        <div class="or">或</div>
+        <input id="importFile" type="file" accept=".epub,.docx,.html,.htm,.xhtml,.txt,.text,.md,.markdown,.mdown,.pdf,.mobi,.azw3"/>
+        <button id="btnUpload" class="btn wide">上传并导入</button>
+        <div id="importNotice" class="notice" hidden></div>
+      </section>
+
+
+
+      <section class="panel grow">
+        <h2>本地项目 <button id="btnProjects" class="mini">刷新</button></h2>
+        <div id="projects" class="projects"></div>
+      </section>
+
+      <section class="panel" id="reimportPanel">
+        <h2>重新读取生成文件</h2>
+        <input id="reimportPath" type="text" placeholder="导出后的文件路径（.epub / .docx / .html / .txt / .md）"/>
+        <button id="btnReimport" class="btn wide">读取并比对译文</button>
+        </section>
+    </aside>
+
+    <main class="main">
+      <section id="workConn" class="panel work-conn">
+        <h2>概览</h2>
+        <div id="workConnDetail" class="conn-detail">正在读取状态…</div>
+      </section>
+      <div id="empty" class="empty">先在连接与模型中设置好模型，然后再导入电子书文件，选择本地项目，给出要求和选择模板后开始翻译。翻译完成后需要进行通篇审阅和修订提高准确率。默认导出文件和源文件格式相同，如果要导出为其他格式需要安装 Calibre。目前只支持翻译为中文。</div>
+      <div id="workspace" hidden>
+        <div class="bookbar">
+          <div><strong id="bookTitle"></strong><span id="bookMeta" class="muted"></span></div>
+          <div class="tabs">
+            <button class="tab" data-tab="source">原文</button>
+            <button class="tab active" data-tab="settings">准备</button>
+            <button class="tab" data-tab="read">阅读与校订</button>
+            <button class="tab" data-tab="images">图片</button>
+            <button class="tab" data-tab="export">导出与报告</button>
+            <button class="tab" data-tab="terms">术语对照表</button>
+          </div>
+        </div>
+
+        <section id="tab-source" class="tabpane" hidden>
+          <div class="panel">
+            <h2>原文 <span id="sourceMeta" class="muted"></span></h2>
+            <div class="row wrap">
+              <label class="lbl">章节</label>
+              <select id="sourceDoc" style="max-width:320px"><option value="">全部章节</option></select>
+              <label class="lbl">每页</label>
+              <select id="sourceLimit">
+                <option value="40">40 段</option>
+                <option value="60" selected>60 段</option>
+                <option value="120">120 段</option>
+                <option value="200">200 段</option>
+              </select>
+              <button id="btnSourcePrev" class="btn">上一页</button>
+              <button id="btnSourceNext" class="btn">下一页</button>
+              <button id="btnSourceTop" class="btn">回到开头</button>
+              <label class="check inline"><input id="sourceShowIds" type="checkbox"/> 显示段落编号</label>
+            </div>
+            <div id="sourcePage" class="muted"></div>
+            <div id="sourceBody" class="srcbody"></div>
+          </div>
+        </section>
+
+        <section id="tab-settings" class="tabpane">
+  <div class="prep-subnav" id="prepSubnav">
+    <span class="prep-slider" id="prepSlider"></span>
+    <button class="prep-tab active" data-prep="requirements">翻译要求</button>
+    <button class="prep-tab" data-prep="template">翻译模板</button>
+    <button class="prep-tab" data-prep="trial">试译</button>
+  </div>
+  <div class="prep-panes">
+    <div class="prep-pane prep-pane-requirements" data-prep-pane="requirements">
+
+          <div id="pdfQualityCard" class="panel" hidden>
+            <h2>文字型 PDF 质量检查（必须确认）</h2>
+            <div id="pdfQualityMsg" class="notice"></div>
+            <div id="pdfQualityStats" class="stats"></div>
+            <label class="check"><input id="pdfQualityBlock" type="checkbox" checked/> 质量不合格时停止翻译</label>
+            <label class="check"><input id="pdfRepairBreaks" type="checkbox" checked/> 识别并修复疑似错误换行（标题、表格、列表、诗歌等合法换行保持原样）</label>
+            <label class="lbl">无意义词句阻断阈值（0.01–1.00，越低越严格）</label>
+            <input id="pdfThreshold" type="number" step="0.01" min="0.01" max="1" value="0.28"/>
+          </div>
+          <div class="grid2">
+            <div class="panel">
+              <h2>本次翻译要求</h2>
+              <label class="lbl">源语言（目标语言为中文，输出用字可在下方选择）</label>
+              <select id="sourceLanguage">
+                <option value="en">英语 English</option>
+                <option value="fr">法语 Français</option>
+                <option value="de">德语 Deutsch</option>
+                <option value="ru">俄语 Русский</option>
+                <option value="ja">日语 日本語</option>
+                <option value="it">意大利语 Italiano</option>
+                <option value="es">西班牙语 Español</option>
+              </select>
+              <div id="langNotice" class="notice" hidden></div>
+              <label class="check"><input id="emotionTone" type="checkbox" checked/> 保留原文感情色彩</label>
+              <label class="lbl">非主语言片段处理</label>
+              <select id="foreignPolicy">
+                <option value="keep_annotate">外文直接译成中文，首次括注语种与原文（默认）</option>
+                <option value="translate_only">只译成中文，不留原文</option>
+                <option value="off">不启用专门规则</option>
+              </select>
+              <label class="lbl">输出中文用字</label>
+              <select id="chineseVariant">
+                <option value="none">简体中文（不转换）</option>
+                <option value="s2t">繁體中文（僅字形轉換）</option>
+                <option value="s2twp">繁體中文（台灣用語習慣，詞彙也轉換）</option>
+                <option value="s2hk">繁體中文（香港用字習慣）</option>
+                <option value="t2s">简体中文（从繁体字形转换）</option>
+                <option value="tw2sp">简体中文（台湾用词习惯，词汇也转换）</option>
+                <option value="hk2s">简体中文（香港用词习惯）</option>
+              </select>
+              <div class="row wrap" style="margin-top:6px">
+                <button id="btnChineseConvert" class="mini" type="button">转换已有译文</button>
+              </div>
+              <div id="chineseVariantNote" class="cap"></div>
+              <h2>速度与上下文</h2>
+              <label class="lbl">翻译速度</label>
+              <select id="contextMode">
+                <option value="fast">快速翻译（只看很短的上下文）</option>
+                <option value="steady" selected>匀速翻译（适中的上下文）</option>
+                <option value="slow">慢速翻译（大量的上下文）</option>
+              </select>
+              <label class="lbl" title="默认 3，同时取回多段译文；结果始终按原书顺序提交，人名首次括注、术语一致性与注释跳转不受影响。遇到 429 限流会自动逐档降到最低 1，并写入速度报告；连续顺利若干批后会自动小幅回升。设为 1 即回到严格串行。">并发请求数（1–8，默认 3）</label>
+              <input id="concurrency" type="number" min="1" max="8" step="1" value="3"/>
+              <label class="check"><input id="packShortUnits" type="checkbox" checked/> 合并翻译短段</label>
+              <label class="lbl" title="原文短于该字符数才可能被合并；每组最多 4 段、合计不超过约 600 字符，且不跨章节文件。调小更保守，调大合并更多但单次请求更长。">短段字符阈值（20–300）</label>
+              <input id="packShortChars" type="number" min="20" max="300" step="10" value="80"/>
+              <label class="check" title="大纲、术语对照表和人名中文译名只分析一次并缓存，后续「继续未完成的单元」直接复用，不再重复发书级模型请求。关闭后每次整书翻译会重新分析全书大纲（术语表与人工译法决定不会被重置），只在改动原书或想换大纲时才需要。"><input id="reusePreparation" type="checkbox" checked/> 复用书级准备（大纲／术语表／人名缓存）</label>
+              <label class="lbl">落盘间隔（每多少段保存一次，1–64）</label>
+              <input id="checkpointUnits" type="number" min="1" max="64" step="1" value="8"/>
+                            <label class="check"><input id="notifyCompletion" type="checkbox" checked/> 翻译完成后通知我</label>
+              <button id="btnNotifyPerm" class="mini">允许系统通知</button>
+              <label class="check"><input id="lexiconLookup" type="checkbox" checked/> 疑点难词自动查词</label>
+            </div>
+            
+<div class="panel">
+              <h2>本书临时模板 <span id="draftMeta" class="muted"></span></h2>
+              <label class="lbl">临时模板说明（本次翻译要求）</label>
+              <textarea id="draftCustom" rows="4" placeholder="例如：本书保留德文概念原文；引文按原书分页；数字一律照原文…"></textarea>
+              <div class="row2">
+                <div><label class="lbl">文风</label><select id="draftStyle">
+                  <option value="">不设置</option><option value="literal">严格直译</option><option value="balanced">直译为基准，适度意译</option><option value="popular">通俗性著作</option><option value="popular_science">科普性著作</option></select></div>
+                <div><label class="lbl">句法处理</label><select id="draftSyntax">
+                  <option value="">不设置</option><option value="chinese">中文句法重组</option><option value="source">保留源语序</option></select></div>
+              </div>
+              <div class="row2">
+                <div><label class="lbl">修辞处理</label><select id="draftRhetoric">
+                  <option value="">不设置</option><option value="aware">识别修辞</option><option value="conservative">识别但保守处理</option><option value="off">不做修辞改写</option></select></div>
+                <div><label class="lbl">回查灵敏度</label><select id="draftRecall">
+                  <option value="">不设置</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></div>
+              </div>
+              <div class="row2">
+                <div><label class="check"><input id="draftAnnot" type="checkbox" checked/> 难译词原词括注</label></div>
+                <div><label class="check"><input id="draftNames" type="checkbox" checked/> 人名首次括注原名</label></div>
+              </div>
+              <label class="lbl">临时术语约定（每行 source =&gt; target）</label>
+              <textarea id="draftGlossary" rows="3" placeholder="capital => 资本&#10;value-form => 价值形式"></textarea>
+              <div class="row wrap">
+                <button id="btnDraftSave" class="btn primary">保存临时模板</button>
+                <button id="btnDraftClear" class="btn danger">清除临时模板</button>
+              </div>
+              <div class="row2">
+                <div><label class="lbl">固定后的模板名称</label><input id="draftPinName" type="text" placeholder="例如：《共产党宣言》翻译模板"/></div>
+                <div><label class="lbl">固定后的类别</label><select id="draftPinKind"></select></div>
+              </div>
+              <div class="row wrap">
+                <button id="btnDraftPin" class="btn">固定为常用模板</button>
+                <label class="check inline"><input id="draftPinBind" type="checkbox" checked/> 固定后绑定本书</label>
+              </div>
+              <div id="draftPreview" class="out"></div>
+              <div id="draftOut" class="out"></div>
+            </div>
+          </div>
+<div class="panel">
+              <h2>图片处理</h2>
+              <label class="radio"><input type="radio" name="imagePolicy" value="keep_images" checked/> <b>保持原状</b></label>
+              <label class="radio"><input type="radio" name="imagePolicy" value="keep_images_and_captions"/> <b>图片与图注都保持原状</b></label>
+              <label class="radio"><input type="radio" name="imagePolicy" value="translate_selected_images"/> <b>后续翻译指定图片</b></label>
+              <label class="check"><input id="includeAppendix" type="checkbox" checked/> 导出时附上「图片文字译文」附录</label>
+              <h2>人名查证</h2>
+              <label class="check"><input id="namesLookup" type="checkbox" checked/> 首次出现时联网查询中文译名</label>
+              <label class="check"><input id="namesWebFallback" type="checkbox" checked/> 维基查不到时用通用搜索兜底</label>
+              <label class="lbl">单次查询超时（秒，整轮另有总时长上限）</label>
+              <input id="namesTimeout" type="number" step="0.5" min="1" max="10" value="2"/>
+              <button id="btnSaveSettings" class="btn primary wide">确认本次要求并保存</button>
+              <div id="settingsMsg" class="msg"></div>
+            </div>
+        
+
+    </div>
+    <div class="prep-pane" data-prep-pane="template" hidden>
+
+          <div class="panel">
+            <h2>本书使用的翻译模板 <span id="tplBoundMeta" class="muted"></span></h2>
+            <div class="row wrap">
+              <select id="tplBindSelect" style="max-width:320px"><option value="">不绑定模板</option></select>
+              <button id="btnTplBind" class="btn">应用到本书</button>
+              <button id="btnTplApplyFields" class="btn">把模板字段套用到本书设置</button>
+              <button id="btnTplUnbind" class="btn">取消绑定</button>
+              <button id="btnTplSaveBind" class="btn primary">保存</button>
+              <span id="tplState" class="savestate"></span>
+            </div>
+            <div id="tplBoundCard" class="tplbound"></div>
+            <h3>本书额外启用的参考中译本</h3>
+            <div id="tplRefChecks" class="refchecks"></div>
+            <div id="tplBindOut" class="out"></div>
+          </div>
+
+          <div>
+            <div class="panel">
+              <h2>翻译要求历史</h2>
+              <div class="row wrap">
+                <button id="btnReqSave" class="btn primary">保存当前要求到历史</button>
+                <button id="btnReqRefresh" class="btn">刷新</button>
+              </div>
+              <div id="reqList" class="reqlist"></div>
+              <div id="reqOut" class="out"></div>
+            </div>
+
+            
+          </div>
+        
+    </div>
+    <div class="prep-pane" data-prep-pane="trial" hidden>
+
+          <div class="panel">
+            <h2>先试译，再整书翻译</h2>
+            <div class="row wrap">
+              <select id="trialDoc"><option value="">全书（从待译起点）</option></select>
+              <input id="trialLimit" type="number" value="3" min="1" max="20"/>
+              <button id="btnTrial" class="btn">试译</button>
+              <button id="btnResume" class="btn">继续未完成的单元</button>
+            </div>
+            <div id="trialScope" class="progress"></div>
+            <div id="progress" class="progress"></div>
+            <div id="noticeBox" class="notice" hidden></div>
+            <div id="runStats" class="stats"></div>
+            <div id="trialOut" class="out"></div>
+          </div>
+          <div class="panel">
+            <h2>翻译速度报告 <button id="btnSpeedRefresh" class="mini">刷新</button> <span id="speedTag" class="muted"></span></h2>
+            <div id="speedOut" class="out"></div>
+          </div>
+        
+    </div>
+  </div>
+  <div class="prepare-footer">
+    <div id="startError" class="start-error" hidden></div>
+    <button id="btnTranslate" class="btn primary">开始整书翻译</button>
+  </div>
+</section>
+
+        
+
+        <section id="tab-read" class="tabpane" hidden>
+  <div id="readProgress" class="read-progress" hidden>
+    <div class="read-progress-head">
+      <b id="readProgressText">翻译准备中…</b>
+      <span id="readProgressPct" class="muted">0%</span>
+    </div>
+    <div class="read-progress-activity">
+      <span id="readActivity">正在准备…</span>
+      <span id="readActivityModel" class="muted">模型：—</span>
+    </div>
+    <div class="read-progress-track"><i id="readProgressBar"></i></div>
+    <div id="readSpeedReport" class="read-speed-report">
+      <button id="btnReadSpeedReport" class="read-speed-toggle" type="button"
+              aria-expanded="false" aria-controls="readSpeedReportPanel">
+        翻译速度报告 <span class="chev" aria-hidden="true">⌄</span>
+      </button>
+      <div id="readSpeedReportPanel" class="read-speed-report-panel" aria-hidden="true">
+        <div id="readSpeedReportOut" class="out"></div>
+      </div>
+    </div>
+    <div class="read-progress-actions">
+      <button id="btnCancelAll" class="btn danger" hidden title="彻底停止并删除本书全部译文、导出文件和报告">取消翻译</button>
+    </div>
+    <div id="readResumeRow" class="read-resume" hidden>
+      <div class="read-resume-copy">
+        <b>上次翻译尚未完成</b>
+        <span id="readResumeMeta" class="cap"></span>
+      </div>
+      <button id="btnReadResume" class="btn primary">继续翻译</button>
+    </div>
+    <div id="readSpeedLevel" class="read-speed" hidden>
+      <span class="cap">速度档位</span>
+      <div class="read-speed-seg">
+        <button type="button" data-speed="precise" class="active">精确</button>
+        <button type="button" data-speed="balanced">均衡</button>
+        <button type="button" data-speed="turbo">极速</button>
+      </div>
+      <span id="readSpeedHint" class="cap">完整复核，准确优先</span>
+    </div>
+    <div class="read-progress-foot">
+      <span id="readProgressHint" class="cap"></span>
+      <span id="readProgressEta" class="cap"></span>
+      <button id="btnCancel" class="btn pause" hidden title="暂停后续请求；已完成的译文会保留">暂停</button>
+    </div>
+  </div>
+  <div id="readExportFooter" class="prepare-footer export-footer" hidden>
+    <button id="btnQuickExport" class="btn primary">立即导出</button>
+  </div>
+          <div class="grid2 readgrid">
+            <div class="panel" id="readPreviewPanel">
+              <div class="preview-controls" id="previewControls">
+              <h2>预览 <span id="readMeta" class="muted"></span>
+                                <select id="previewChapter" class="preview-chapter" hidden title="选择章节跳转"></select>
+                <button id="btnPrev" class="mini">上一页</button><button id="btnNext" class="mini">下一页</button>
+                <span class="read-fonts" id="readFontControls" aria-label="预览字号">
+                  <span class="cap">字号</span>
+                  <button type="button" class="mini" data-font="small">小</button>
+                  <button type="button" class="mini active" data-font="medium">中</button>
+                  <button type="button" class="mini" data-font="large">大</button>
+                </span>
+                <button id="btnExpandPreview" class="mini" aria-pressed="false">放大</button></h2>
+              <div class="row wrap readtools">
+                <button id="btnModeMd" class="mini active">Markdown 预览</button>
+                <button id="btnModeCompare" class="mini">紧凑对照</button>
+                <label class="check inline"><input id="chkShowSource" type="checkbox"/> 显示原文</label>
+                <button id="btnCopyMd" class="mini">复制 Markdown</button>
+                <button id="btnDownloadMd" class="mini">下载 .md</button>
+              </div>
+              <div class="search-block">
+              <div class="row wrap searchrow">
+                <input id="readSearch" type="search" placeholder="全文搜索原文或译文…" style="max-width:340px"/>
+                <select id="readSearchScope" style="max-width:130px">
+                  <option value="both">原文+译文</option>
+                  <option value="source">仅原文</option>
+                  <option value="translation">仅译文</option>
+                </select>
+                <button id="btnReadSearch" class="mini">搜索</button>
+                <span id="residueNav" class="residue-nav" hidden>
+                  <button id="btnResiduePrev" class="mini" type="button">上一处</button>
+                  <span id="residueMeta" class="cap" title="待人工解决问题的段落已经标红"></span>
+                  <button id="btnResidueNext" class="mini" type="button">下一处</button>
+                </span>
+                <span id="readSearchMeta" class="muted"></span>
+              </div>
+              <div id="searchResultsWrap" class="search-results-wrap" hidden>
+                <div id="readSearchResults" class="searchresults"></div>
+                <button id="btnSearchClose" class="search-collapse" type="button"
+                        title="向上收起搜索结果" aria-label="向上收起搜索结果">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="m6 15 6-6 6 6" fill="none" stroke="currentColor"
+                          stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                </button>
+              </div>
+              </div>
+              <div class="mobile-preview-actions">
+                <button id="btnMobileMenuClose" class="btn" type="button">收起菜单 ▲</button>
+                <button id="btnMobileFeedback" class="btn" type="button">修改意见</button>
+                <button id="btnMobilePreviewClose" class="btn" type="button">退出放大</button>
+              </div>
+              </div>
+              <button id="btnMobilePreviewMenu" class="mobile-preview-menu" type="button"
+                      title="展开预览菜单" aria-label="展开预览菜单" aria-expanded="false">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" fill="none" stroke="currentColor"
+                        stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <div id="units" class="units mdview font-medium"></div>
+              <button id="btnPreviewMinimize" class="preview-fab" type="button"
+                      title="缩小预览" aria-label="缩小预览">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3.5 3.5 9 9M9 9H4.8M9 9V4.8
+                           M20.5 3.5 15 9M15 9H19.2M15 9V4.8
+                           M3.5 20.5 9 15M9 15H4.8M9 15V19.2
+                           M20.5 20.5 15 15M15 15H19.2M15 15V19.2"/>
+                </svg>
+              </button>
+              <button id="btnFeedbackToggle" class="preview-fab feedback-fab" type="button"
+                      title="展开修改意见" aria-label="展开修改意见" aria-expanded="false">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M9.2 6.8 14.8 12l-5.6 5.2"/>
+                </svg>
+              </button>
+            </div>
+            <div class="panel" id="readFeedbackPanel">
+              <h2>修改意见 <button id="btnMobileFeedbackClose" class="mini mobile-feedback-close"
+                    type="button" title="收起修改意见" aria-label="收起修改意见">收起 ▲</button></h2>
+              <label class="lbl">选中的文本</label>
+              <textarea id="selectedText" rows="5" placeholder="点击段落后会填入完整文本，或直接选中文字"></textarea>
+              <label class="lbl">修改意见</label>
+              <textarea id="comment" rows="4" placeholder="例如：这里把否定关系译反了；或：该术语全书统一译为…"></textarea>
+              <label class="lbl">作用范围</label>
+              <select id="scope">
+                <option value="unit">仅当前段落</option>
+                <option value="chapter">本章</option>
+                <option value="term">包含该词的所有段落</option>
+                <option value="book">全书</option>
+              </select>
+              <label class="check"><input id="feedbackSyncGlossary" type="checkbox"/>
+                同时更新术语表／人名表（全书统一译法）</label>
+              <div id="feedbackGlossaryFields" class="row wrap" hidden>
+                <select id="feedbackGlossaryKind" style="max-width:90px">
+                  <option value="term">术语</option>
+                  <option value="name">人名</option>
+                </select>
+                <input id="feedbackGlossarySource" type="text" placeholder="原文词／人名，例如 proletariat"/>
+                <input id="feedbackGlossaryTarget" type="text" placeholder="统一中文译名，例如 无产阶级"/>
+              </div>
+              <button id="btnFeedback" class="btn primary wide">生成修订建议</button>
+              <div id="revisionOut" class="out"></div>
+              <div class="row"><button id="btnAccept" class="btn" hidden>接受修订</button><button id="btnRollback" class="btn">回滚上一次修改</button></div>
+            </div>
+          </div>
+
+          <button id="btnAiReview" class="btn primary ai-review-bar" type="button">AI 通篇审阅</button>
+          <button id="btnAiReviewTerminate" class="btn danger ai-review-terminate" type="button" hidden>彻底终止</button>
+          <div id="aiReviewPanel" class="ai-review-panel" hidden>
+            <div class="ai-review-head">
+              <b id="aiReviewState">准备审阅…</b>
+              <span id="aiReviewMeta" class="muted"></span>
+              <span id="aiReviewCount" class="ai-review-count"></span>
+              <button id="btnAiReviewExpand" class="mini ai-review-expand" type="button">放大</button>
+              <button id="btnAiReviewCancel" class="mini" type="button" hidden>停止审阅</button>
+            </div>
+            <button id="btnAiAdoptAll" class="btn ai-adopt-all" type="button" hidden>自动接受可靠建议</button>
+            <div id="aiReviewFilters" class="ai-review-filters" hidden>
+              <button type="button" data-review-filter="manual">需人工 0</button>
+              <button type="button" data-review-filter="auto">可自动 0</button>
+              <button type="button" data-review-filter="all">全部 0</button>
+            </div>
+            <div id="aiReviewFilterEmpty" class="cap" hidden></div>
+            <div id="aiReviewIssues" class="ai-review-issues"></div>
+          </div>
+          <div id="aiEditOverlay" class="ai-edit-overlay" hidden>
+            <div class="ai-edit-card">
+              <h3>人工修改</h3>
+              <div class="cap" id="aiEditSource"></div>
+              <textarea id="aiEditText" rows="10" placeholder="修改这一段译文…"></textarea>
+              <div class="row wrap ai-edit-actions">
+                <button id="btnAiEditDict" class="btn" type="button" title="选中文字后查词；未选中时查光标所在单词">查词</button>
+                <button id="btnAiEditCancel" class="btn" type="button">取消</button>
+                <button id="btnAiEditConfirm" class="btn primary" type="button">确认修改</button>
+              </div>
+            </div>
+          </div>
+
+          <details id="factsDrawer" class="drawer">
+            <summary>事实疑点</summary>
+            <div class="drawerbody">
+              <div class="row wrap">
+                <button id="btnFactsScan" class="mini" type="button">重新扫描疑点</button>
+                <span id="factsState" class="savestate"></span>
+              </div>
+              <div id="factsBody" class="factsbody"></div>
+            </div>
+          </details>
+
+          <details id="outlineDrawer" class="drawer">
+            <summary>大纲（临时生成仅用于指导AI翻译）</summary>
+            <div class="drawerbody">
+              <div class="row wrap">
+                <button id="btnOutlineRefresh" class="mini" type="button">刷新</button>
+                <button id="btnOutlineRebuild" class="mini" type="button">按新参数重建大纲</button>
+                <button id="btnOutlineSave" class="btn" type="button">保存大纲</button>
+                <span id="drawerState" class="savestate"></span>
+              </div>
+              <div id="outlineParams" class="paramsrow"></div>
+              <div id="outlineBody" class="outlinebody"></div>
+            </div>
+          </details>
+        </section>
+
+        <section id="tab-terms" class="tabpane" hidden>
+  <div class="terms-subnav" id="termsSubnav">
+    <span class="terms-slider" id="termsSlider"></span>
+    <button class="terms-tab active" data-terms-page="terms">专业术语</button>
+    <button class="terms-tab" data-terms-page="names">人名</button>
+  </div>
+  <div class="terms-pane" data-terms-pane="terms">
+
+          <div class="panel">
+            <h2>专业术语 <span id="termMeta" class="muted"></span></h2>
+            <div class="row wrap">
+              <span id="memoryStats" class="muted">翻译记忆：读取中…</span>
+              <button id="btnMemoryRebuild" class="mini">重建翻译记忆</button>
+            </div>
+            <div id="termPending" class="notice" hidden></div>
+            <div id="termRewriteWarn" class="notice" hidden></div>
+            <div class="row wrap">
+              <button id="btnTermsRefresh" class="btn">刷新</button>
+              <button id="btnTermsGenerate" class="btn">立即生成术语表</button>
+              <button id="btnTermsSave" class="btn primary">保存并同步全书</button>
+              <button id="btnTermsRollback" class="btn">回滚上一次修改</button>
+              <button id="btnTermCsvExport" class="mini">导出 CSV</button>
+              <button id="btnTermCsvImport" class="mini">导入 CSV</button>
+              <input id="termCsvFile" type="file" accept=".csv,text/csv" hidden/>
+              <button id="btnTermsRetranslate" class="btn" hidden>标记为待重译</button>
+              <span id="termState" class="savestate"></span>
+            </div>
+            <div id="termResult" class="out"></div>
+            <h3>是否在书的结尾保留术语对照表</h3>
+            <div class="term-appendix-line">
+              <span id="termAppendixState" class="cap">否 · 不保留</span>
+              <label class="check inline term-appendix-switch">
+                <span>保留在书末</span>
+                <input id="termAppendixToggle" type="checkbox"/>
+              </label>
+            </div>
+            <div class="term-view-switch">
+              <button id="btnTermViewTerms" class="term-view-btn active" type="button">原文术语</button>
+              <button id="btnTermViewDoubts" class="term-view-btn" type="button">待补词条</button>
+            </div>
+            <div id="termViewTermsPane">
+              <div id="termBody" class="termbook term-list"></div>
+            </div>
+            <div id="termViewDoubtsPane" hidden>
+              <h3>待补词条（从本次译后疑点生成）</h3>
+              <div class="row wrap">
+                <button id="btnDoubtScan" class="btn">扫描疑点并查词</button>
+                <button id="btnDoubtNoModel" class="btn">只用本书词典扫描</button>
+                <button id="btnDoubtSave" class="btn primary">保存词条决定</button>
+                <span id="doubtState" class="savestate"></span>
+              </div>
+              <div id="doubtList" class="termbook term-list"></div>
+            </div>
+          </div>
+        
+  </div>
+  <div class="terms-pane" data-terms-pane="names" hidden>
+
+          <div class="panel">
+            <h2>人名 <span id="nameMeta" class="muted"></span></h2>
+            <div id="namePrivacy" class="notice">本功能会把人名字符串发送到外部网站。若书稿含敏感人名，请在「准备」中关闭「联网查询人名中文译名」。</div>
+            <div class="row wrap">
+              <button id="btnNamesScan" class="btn">扫描全书人名</button>
+              <button id="btnNamesRefresh" class="btn">刷新</button>
+              <button id="btnNamesSave" class="btn primary">保存译法</button>
+              <span id="nameState" class="savestate"></span>
+            </div>
+            <div id="nameStats" class="stats"></div>
+            <div id="nameResult" class="out"></div>
+            <div id="nameBody" class="termbook"></div>
+          </div>
+        
+  </div>
+</section>
+
+        
+
+        
+
+        <section id="tab-images" class="tabpane" hidden>
+          <div class="panel">
+            <h2>选择图片翻译 <span id="imageMeta" class="muted"></span></h2>
+            <div class="row wrap">
+              <button id="btnImagesRefresh" class="btn">重新扫描</button>
+              <button id="btnImagesAll" class="btn">全选</button>
+              <button id="btnImagesNone" class="btn">全不选</button>
+              <button id="btnImagesPending" class="btn">仅选未翻译</button>
+              <button id="btnTranslateImages" class="btn primary">翻译选中图片</button>
+              <button id="btnCancelImages" class="btn danger" hidden>取消图片翻译</button>
+              <label class="check inline"><input id="imgForce" type="checkbox"/> 重新翻译已完成的图片</label>
+            </div>
+            <div id="imageProgress" class="progress"></div>
+            <div id="imageNotice" class="notice" hidden></div>
+            <div id="imageStats" class="stats"></div>
+            <div id="imagesGrid" class="imggrid"></div>
+          </div>
+        </section>
+
+        <section id="tab-export" class="tabpane" hidden>
+          <div class="panel">
+            <h2>导出</h2>
+            <div class="row wrap">
+              <label class="lbl" id="exportFormatLabel" for="exportFormat">导出文件类型</label>
+              <select id="exportFormat" style="max-width:240px"></select>
+              <input id="exportName" type="text" placeholder="输出文件名（可留空，不含扩展名）"/>
+              <label class="lbl" for="translatorInfo">译者信息（可选）</label>
+              <input id="translatorInfo" type="text" placeholder="例如：张三 · 译者 / 联系方式"/>
+              <button id="btnExport" class="btn primary">导出</button>
+              <a id="downloadLink" class="btn" hidden href="#">下载文件</a>
+              <button id="btnBilingualMd" class="btn">下载双语对照 .md</button>
+              <button id="btnBilingualTxt" class="btn">下载双语对照 .txt</button>
+            </div>
+            <div id="exportFormatNote" class="cap"></div>
+            <label class="lbl" for="exportDir">默认导出位置</label>
+            <div class="row wrap">
+              <input id="exportDir" type="text" placeholder="选择或填写默认导出文件夹"/>
+              <button id="btnExportDirBrowse" class="btn">选择文件夹</button>
+              <button id="btnExportDirSave" class="btn primary">保存位置</button>
+              <button id="btnExportDirOpen" class="btn">打开文件夹</button>
+            </div>
+            <div id="exportDirNote" class="cap"></div>
+            <label class="check" id="exportAppendixRow"><input id="exportAppendix" type="checkbox" checked/> 包含「图片文字译文」附录（仅 EPUB）</label>
+            <div id="exportOut" class="out"></div>
+            <div id="calibrePanel">
+              <h3>Calibre 检测 <span id="calibreMeta" class="muted"></span></h3>
+              <div id="calibreState" class="notice"></div>
+              <label class="lbl">Calibre 安装目录（自动找不到时手动填写）</label>
+              <div class="row"><input id="calibrePath" type="text" placeholder="C:\Program Files\Calibre2"/><button id="btnCalibreSave" class="btn">保存路径</button><button id="btnCalibreDetect" class="btn">重新探测</button></div>
+              <div id="calibreOut" class="out"></div>
+            </div>
+          </div>
+          <div class="panel">
+            <h2>质量与结构报告 <button id="btnReport" class="mini">刷新</button> <button id="btnReportSpeed" class="mini">查看速度报告</button> <span id="reportLive" class="muted">自动刷新已开启</span></h2>
+            <div id="reportOut" class="out"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- ============ 连接与模型 ============ -->
+  <!-- ============ 模板编辑器（独立视图） ============ -->
+  <div class="body" id="viewTemplates" hidden>
+    <main class="main">
+      <div class="panel" id="learnPanel">
+        <h2>从已有中译本与原版书学习模板 <span id="parSessionMeta" class="muted"></span></h2>
+        <div class="row wrap">
+          <label class="lbl">中译本（可多选，必填）</label>
+          <input id="learnRefs" type="file" multiple accept=".epub,.docx,.html,.htm,.xhtml,.txt,.text,.md,.markdown,.mdown,.pdf" style="max-width:300px"/>
+          <label class="lbl" data-icon="A">原版书（可多选，建议）</label>
+          <input id="learnOrigs" type="file" multiple accept=".epub,.docx,.html,.htm,.xhtml,.txt,.text,.md,.markdown,.mdown,.pdf" style="max-width:300px"/>
+        </div>
+        <div class="row wrap learn-options">
+          <div class="learn-option">
+            <label class="lbl">借用术语的项目（可选）</label>
+            <select id="parBook" style="max-width:280px"><option value="">不借用</option></select>
+          </div>
+        </div>
+        <div class="row wrap learn-options">
+          <div class="learn-option">
+            <label class="lbl">学习深度</label>
+            <select id="learnLevel" style="max-width:240px">
+              <option value="quick">快速抽样（8 组配对）</option>
+              <option value="standard" selected>标准抽样（32 组配对）</option>
+              <option value="deep">深度整本（作者正文分批）</option>
+            </select>
+          </div>
+          <label class="check inline"><input id="learnUseModel" type="checkbox" checked/> 用模型归纳</label>
+        </div>
+        <div class="row wrap learn-options">
+          <div class="learn-option">
+            <label class="lbl">参考模板（可选）</label>
+            <select id="learnReferenceTemplate" style="max-width:320px">
+              <option value="">不参考已有模板</option>
+            </select>
+            <span class="cap">AI 会对照该模板关注的方法维度，提炼更普遍的方法，不照抄其个别措辞。</span>
+          </div>
+        </div>
+        <div id="learnFiles" class="learn-staging">
+          <div class="learn-col" data-kind="refs">
+            <div class="learn-colhead"><b>中译本</b><span id="learnRefCount" class="learn-count">0 本</span><button id="btnLearnRefClear" class="mini" type="button">清空</button></div>
+            <div id="learnRefList" class="learn-filelist"><div class="learn-empty">拖拽电子书到此，或点上方「选择文件」</div></div>
+          </div>
+          <div class="learn-col" data-kind="origs">
+            <div class="learn-colhead"><b><span class="learn-mark-a">A</span> 原版书</b><span id="learnOrigCount" class="learn-count">0 本</span><button id="btnLearnOrigClear" class="mini" type="button">清空</button></div>
+            <div id="learnOrigList" class="learn-filelist"><div class="learn-empty">拖拽电子书到此，或点上方「选择文件」</div></div>
+          </div>
+        </div>
+        <div class="learn-focus" id="learnFocusBox">
+          <label class="lbl" for="learnFocus">学习重点（生成模板前给 AI 的文本指令）</label>
+          <textarea id="learnFocus" rows="3" placeholder="例如：重点学习作者如何拆解长句、如何处理反讽和引文；术语优先采用通行译法，避免过度意译。"></textarea>
+          </div>
+        <div class="row wrap learn-actions">
+          <button id="btnLearnAnalyze" class="btn primary">加入待办</button>
+          <span id="learnMeta" class="muted"></span>
+        </div>
+        <div id="learnEstimate" class="notice" hidden></div>
+        <div class="learnqueuehead">
+          <b>待办队列</b> <span id="queueMeta" class="muted">暂无任务</span>
+          <button id="btnQueueRefresh" class="mini">刷新</button>
+          <span class="cap">保存为新模板后自动隐藏；合并到已有模板会保留</span>
+        </div>
+        <div id="queueList" class="reqlist queue learnqueue"></div>
+        <div class="row wrap">
+          <button id="btnQueueStart" class="btn primary">开始学习</button>
+          <span id="queueOut" class="out"></span>
+        </div>
+        <div class="row wrap">
+          <label class="lbl">学习结果合并到</label>
+          <select id="parMergeTarget" style="max-width:320px"><option value="">请选择已有模板…</option></select>
+          <button id="btnParMerge" class="btn">进行合并</button>
+          <span id="parMergeOut" class="out"></span>
+          <span class="cap">合并后保留分析结果，可继续合并到其他模板。</span>
+        </div>
+        <div id="mergePreview" class="notice" hidden></div>
+        <div id="parSummary" class="out"></div>
+        <div id="parDiffs" class="diffs"></div>
+        <div id="parSamples" class="samples"></div>
+        <h3>AI 学到的方法要点（可删改）</h3>
+        <div id="parMethodList" class="methodlist"></div>
+        <label class="lbl">方法要点（每行一条，可直接编辑）</label>
+        <textarea id="parMethod" rows="6" placeholder="分析后会自动填入；也可以手写。"></textarea>
+        <label class="lbl">需要避免的做法（每行一条）</label>
+        <textarea id="parAvoid" rows="3"></textarea>
+        <label class="lbl">术语（每行 source =&gt; target）</label>
+        <textarea id="parGlossary" rows="4" placeholder="capital => 资本"></textarea>
+        <div id="parGlossaryList" class="methodlist"></div>
+        <label class="lbl">补充备注（会写进模板的固定要求）</label>
+        <textarea id="parNotes" rows="3" placeholder="例如：版本差异处的处理原则；某类脚注不译…"></textarea>
+        <div class="row2">
+          <div><label class="lbl">模板名称</label><input id="parName" type="text" placeholder="例如：《共产党宣言》翻译模板"/></div>
+          <div><label class="lbl">类别</label><select id="parKind"></select></div>
+        </div>
+        <div class="row2">
+          <div><label class="lbl">母模板（继承）</label><select id="parParent"><option value="">无 · 顶层模板</option></select></div>
+          <div></div>
+        </div>
+        <div class="row wrap">
+          <button id="btnParSaveTemplate" class="btn primary">保存为新模板</button>
+          <span class="cap">按上方名称、类别与母模板保存为一个新模板。</span>
+        </div>
+        <div class="row wrap">
+          <button id="btnParSaveDetails" class="btn">保存这些修改</button>
+          <button id="btnParLocalReview" class="btn">本地复核</button>
+          <button id="btnParUndoSave" class="btn" hidden>撤销上次保存</button>
+          <button id="btnParDiscard" class="btn danger">放弃本次分析</button>
+        </div>
+        <div id="parOut" class="out"></div>
+      </div>
+
+                      <section class="panel">
+        <h2>模板编辑器 <span id="tplEditMeta" class="muted"></span></h2>
+        <div class="row wrap">
+          <label class="lbl">当前模板</label>
+          <select id="studioTemplateSelect" style="max-width:340px"></select>
+          <button id="btnStudioRefresh" class="mini">刷新</button>
+          <button id="btnTplNew" class="btn">新建空白模板</button>
+          <button id="btnTplChild" class="btn">以当前模板建子模板</button>
+          <button id="btnTplSaveEdit" class="btn primary">保存模板</button>
+          <button id="btnTplUndo" class="btn" hidden>撤销上次保存</button>
+          <button id="btnTplMerge" class="btn">合并两个模板</button>
+          <button id="btnTplDelete" class="btn danger">删除</button>
+          <button id="btnLearnCurrent" class="btn">用书稿学习并合并到本模板</button>
+        </div>
+        <div id="tplMergeBox" class="notice" hidden>
+          <div class="row wrap">
+            <label class="lbl">源模板（内容将被并入）</label>
+            <select id="tplMergeSource" style="max-width:280px"></select>
+            <label class="lbl">合并到（保留的一方）</label>
+            <select id="tplMergeTarget" style="max-width:280px"></select>
+            <button id="btnTplMergeConfirm" class="btn primary">确认合并</button>
+            <button id="btnTplMergeCancel" class="btn">取消</button>
+          </div>
+          <div class="cap">两个模板都会保留；目标模板已有的同名字段和术语优先。</div>
+        </div>
+        <div class="tplstudio">
+          <div class="tpllib">
+            <div id="libList" class="reqlist"></div>
+            <div id="libOut" class="out"></div>
+            <h3>分析记录</h3>
+            <div id="studioSessions" class="reqlist"></div>
+          </div>
+          <div class="tplform">
+            <div class="row2">
+              <div><label class="lbl">模板名称</label><input id="tplName" type="text" placeholder="例如：黑格尔翻译模板"/></div>
+              <div><label class="lbl">层级类别</label><select id="tplKind"></select></div>
+            </div>
+            <div class="row2">
+              <div><label class="lbl">母模板（继承）</label><select id="tplParent"><option value="">无 · 顶层模板</option></select></div>
+              <div><label class="lbl">标签（逗号分隔）</label><input id="tplTags" type="text" placeholder="德国观念论, 辩证法"/></div>
+            </div>
+            <label class="lbl">备注</label>
+            <input id="tplNotes" type="text" placeholder="例如：专用于《精神现象学》的术语与句式"/>
+            <div id="tplLearnedBooks" class="cap"></div>
+            <label class="lbl">本次固定要求（子模板留空则继承母模板）</label>
+            <textarea id="tplCustom" rows="3" placeholder="例如：保留德文概念原文括注；概念对立不得改写为因果叙述…"></textarea>
+            <label class="check inline"><input id="tplCustomClear" type="checkbox"/> 覆盖为空白</label>
+            <div class="row2">
+              <div><label class="lbl">文风</label><select id="tplStyle">
+                <option value="">继承／不设置</option><option value="literal">严格直译</option><option value="balanced">直译为基准，适度意译</option><option value="popular">通俗性著作</option><option value="popular_science">科普性著作</option></select></div>
+              <div><label class="lbl">回查灵敏度</label><select id="tplRecall">
+                <option value="">继承／不设置</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option></select></div>
+            </div>
+            <div class="row2">
+              <div><label class="lbl">修辞处理</label><select id="tplRhetoric">
+                <option value="">继承／不设置</option><option value="aware">识别修辞（默认）</option><option value="conservative">识别但保守处理</option><option value="off">不做修辞改写</option></select></div>
+              <div><label class="lbl">句法处理</label><select id="tplSyntax">
+                <option value="">继承／不设置</option><option value="chinese">中文句法重组（默认）</option><option value="source">保留源语序</option></select></div>
+            </div>
+            <div class="row2">
+              <div><label class="lbl">难译词原词括注</label><select id="tplAnnot">
+                <option value="">继承／不设置</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+              <div><label class="lbl">人名首次括注原名</label><select id="tplNames">
+                <option value="">继承／不设置</option><option value="true">开启</option><option value="false">关闭</option></select></div>
+            </div>
+            <div class="row2">
+              <div><label class="lbl">每章要点条数（3–8）</label><input id="tplPoints" type="number" min="3" max="8" placeholder="留空继承"/></div>
+              <div><label class="lbl">关键句比例（0.01–0.30）</label><input id="tplRatio" type="number" step="0.01" min="0.01" max="0.30" placeholder="留空继承"/></div>
+            </div>
+            <div class="row wrap glossbar">
+              <label class="lbl">模板术语约定 <span id="tplGlossaryCount" class="muted"></span></label>
+              <button id="btnTplGlossaryToggle" class="mini" type="button">收起</button>
+              <button id="btnTplGlossaryAdd" class="mini" type="button">添加一行</button>
+              </div>
+            <div id="tplGlossaryWrap">
+              <table class="termtable tplglossary" id="tplGlossaryTable">
+                <thead><tr><th>原文</th><th>译法</th><th>禁用译法（可选）</th><th></th></tr></thead>
+                <tbody id="tplGlossaryBody"></tbody>
+              </table>
+            </div>
+            <label class="check"><input id="tplEnabled" type="checkbox" checked/> 启用该模板</label>
+            <label class="lbl">模板自带的参考中译本</label>
+            <div id="tplRefPicker" class="refchecks"></div>
+            <div id="tplEditOut" class="out"></div>
+          </div>
+        </div>
+      </section>
+
+</main>
+  </div>
+
+  <!-- ============ 网页书 → EPUB ============ -->
+  <div class="body" id="viewWeb" hidden>
+    <aside class="side">
+      <section class="panel">
+        <h2>网页书 → EPUB</h2>
+        <label class="lbl">目录页（索引页）网址</label>
+        <input id="webUrl" type="text" placeholder="https://www.marxists.org/archive/marx/works/1867-c1/"/>
+        <label class="lbl">书名（可选，留空取网页标题）</label>
+        <input id="webTitle" type="text" placeholder="例如：资本论 第一卷"/>
+        <label class="lbl">作者（可选）</label>
+        <input id="webAuthor" type="text" placeholder="例如：Karl Marx"/>
+        <label class="check"><input id="webUseModel" type="checkbox" checked/> 用模型辅助识别章节类型</label>
+        <label class="check"><input id="webImportProject" type="checkbox" checked/> 生成后同时导入工作台</label>
+        <div class="row wrap">
+          <button id="btnWebScan" class="btn primary">识别章节</button>
+        </div>
+        <div id="webOut" class="out"></div>
+      </section>
+      
+    </aside>
+    <main class="main">
+      <section class="panel">
+        <h2>章节与页面 <span id="webMeta" class="muted"></span></h2>
+        <div class="row wrap">
+          <button id="btnWebImport" class="btn primary" disabled>导入为电子书</button>
+          <span class="cap">按目录页顺序排列；取消勾选可跳过不需要的页面。</span>
+        </div>
+        <div id="webChapters" class="webchapters"></div>
+      </section>
+
+      <section class="panel">
+        <h2>导出 EPUB <span id="webExportMeta" class="muted"></span></h2>
+        <div class="row wrap">
+          <label class="lbl">已生成的网页书</label>
+          <select id="webExportSource" style="max-width:460px"></select>
+          <button id="btnWebExportRefresh" class="mini">刷新</button>
+        </div>
+        <div class="row wrap">
+          <label class="lbl">保存到</label>
+          <input id="webExportPath" type="text" placeholder="D:\books\书名.epub" style="min-width:420px"/>
+          <button id="btnWebExportSave" class="btn">保存到该位置</button>
+          <button id="btnWebExportPicker" class="btn primary">选择位置保存…</button>
+        </div>
+        <div class="row wrap">
+          <label class="check inline"><input id="webExportOverwrite" type="checkbox"/> 覆盖同名文件</label>
+          <button id="btnWebExportDownload" class="btn">浏览器下载</button>
+          <button id="btnWebExportOpen" class="btn">打开所在文件夹</button>
+          <button id="btnWebExportCopyPath" class="btn">复制文件夹路径</button>
+        </div>
+        <div id="webExportOut" class="out"></div>
+      </section>
+
+
+    </main>
+  </div>
+
+  <!-- ============ 识别 PDF → EPUB ============ -->
+  <div class="body" id="viewPdfOcr" hidden>
+    <aside class="side">
+      <section class="panel">
+        <h2>扫描 PDF → EPUB</h2>
+        <label class="lbl">本机 PDF 绝对路径</label>
+        <input id="ocrPdfPath" type="text" placeholder="C:\books\scanned.pdf"/>
+        <div class="or">或</div>
+        <input id="ocrPdfFile" type="file" accept=".pdf"/>
+        <label class="lbl">输出书名（可选，留空取原文件名）</label>
+        <input id="ocrTitle" type="text" placeholder="例如：逻辑学（上）"/>
+        <label class="lbl">识别引擎模式</label>
+        <select id="ocrMode">
+          <option value="local_gpu">本地 GPU 高性能 (pdf2epub · 0 Token)</option>
+          <option value="vision">视觉大模型省流版 (无 GPU / 轻量)</option>
+        </select>
+        <div id="ocrLocalOpts">
+          <label class="lbl">OCR 识别模型</label>
+          <select id="ocrModel">
+            <option value="PP-OCRv6_medium" selected>PP-OCRv6_medium（均衡高精度，默认）</option>
+            <option value="PP-OCRv6_small">PP-OCRv6_small（轻量快速）</option>
+            <option value="PP-OCRv6_tiny">PP-OCRv6_tiny（极速预览）</option>
+          </select>
+          <div class="row2">
+            <div>
+              <label class="lbl">渲染 DPI</label>
+              <select id="ocrDpi">
+                <option value="300">300 DPI</option>
+                <option value="400" selected>400 DPI（推荐）</option>
+                <option value="600">600 DPI</option>
+              </select>
+            </div>
+            <div>
+              <label class="lbl">图像预处理</label>
+              <select id="ocrProfile">
+                <option value="old_book" selected>古旧扫描书</option>
+                <option value="light">轻度去噪</option>
+                <option value="aggressive">强力去阴影</option>
+              </select>
+            </div>
+          </div>
+          <label class="check"><input id="ocrSpread" type="checkbox" checked/> 自动检测双页扫描并中缝切分</label>
+          <label class="check"><input id="ocrPreserveLayout" type="checkbox"/> 保留原书翻页分隔与印刷页码</label>
+          <label class="check"><input id="ocrAiCorrect" type="checkbox"/> 启用 AI 段落校对（沿用当前模型）</label>
+          <label class="check"><input id="ocrAiNotes" type="checkbox"/> 启用 AI 注释候选对齐（沿用当前模型）</label>
+        </div>
+        <div id="ocrVisionOpts" hidden>
+          <div class="row2">
+            <div>
+              <label class="lbl">页码范围（留空为全书）</label>
+              <input id="ocrPageRange" type="text" placeholder="例如 1-20,25"/>
+            </div>
+            <div>
+              <label class="lbl">长边压缩像素</label>
+              <select id="ocrMaxSide">
+                <option value="1024">1024 px（更省 Token）</option>
+                <option value="1280" selected>1280 px（均衡推荐）</option>
+                <option value="1600">1600 px（小字清晰）</option>
+              </select>
+            </div>
+          </div>
+          <label class="check"><input id="ocrPreferTextLayer" type="checkbox" checked/> 原生文字层直出（0 Token 跳过识别）</label>
+          <label class="check"><input id="ocrTwoUp" type="checkbox" checked/> 两页竖拼一次识别（Token 减半）</label>
+          <div class="row wrap" style="margin-top:6px">
+            <button id="btnOcrEstimate" class="btn" type="button">预估 Token 与页数</button>
+          </div>
+          <div id="ocrEstimateOut" class="out" style="margin-top:6px"></div>
+        </div>
+        <label class="check"><input id="ocrAutoImport" type="checkbox" checked/> 识别完成后自动导入工作台</label>
+        <div class="row wrap" style="margin-top:12px">
+          <button id="btnOcrStart" class="btn primary">开始识别 PDF</button>
+          <button id="btnOcrResume" class="btn primary" type="button" hidden>继续识别</button>
+          <button id="btnOcrCancel" class="btn danger" hidden>取消识别</button>
+        </div>
+        <div id="ocrOut" class="out"></div>
+      </section>
+    </aside>
+    <main class="main">
+      <section class="panel">
+        <h2>识别引擎与模型继承 <button id="btnOcrRefresh" class="mini">刷新自检</button></h2>
+        <div id="ocrEngineStatus" class="conn-detail">正在检查本地 OCR 引擎状态…</div>
+      </section>
+      <section class="panel" id="ocrProgressPanel" hidden>
+        <h2>当前识别进度 <span id="ocrStageLabel" class="tag">待命</span></h2>
+        <div class="pbar"><div id="ocrProgressBar" class="pbar-in" style="width:0%"></div></div>
+        <div id="ocrProgressText" class="hint" style="margin-top:8px"></div>
+        <pre id="ocrLogs" class="hint" style="max-height:200px;overflow:auto;background:var(--surface-muted);padding:10px;border-radius:8px;margin-top:10px;white-space:pre-wrap"></pre>
+      </section>
+      <section class="panel">
+        <h2>识别记录与 EPUB 产物 <button id="btnOcrJobsRefresh" class="mini">刷新</button></h2>
+        <div id="ocrJobsList" class="projects"></div>
+      </section>
+    </main>
+  </div>
+
+  <div class="body" id="viewConnect" hidden>
+    <aside class="side">
+      <section class="panel usage-panel">
+        <h2>Token 使用</h2>
+        <div class="row wrap usage-controls">
+          <button id="usageHour" class="mini active">按小时</button>
+          <button id="usageDay" class="mini">按天</button>
+          <span class="usage-sep"></span>
+          <button id="usageTokens" class="mini active">总量</button>
+          <button id="usageRate" class="mini">速率</button>
+          <button id="usageCost" class="mini">花费</button>
+        </div>
+        <div id="usageChart" class="usagechart"><div class="cap">正在读取用量…</div></div>
+<div id="usageTip" class="usage-tip" hidden></div>
+        <div id="usageSummary" class="usagesummary"></div>
+        <div id="usageModels" class="usage-models"></div>
+      </section>
+      <section class="panel" id="connDetailsPanel">
+        <h2>连接详情</h2>
+        <div id="connDetailTip" class="conn-detail">正在读取状态…</div>
+      </section>
+    </aside>
+    <main class="main">
+      <section class="panel">
+        <h2>连接设置</h2>
+        <div class="grid2">
+          <div>
+            <label class="lbl">服务商预设</label>
+            <select id="connProvider"></select>
+            <p id="connProviderNote" class="hint"></p>
+            <label class="lbl">API 地址（base_url，通常需含 /v1）</label>
+            <input id="connBaseUrl" type="text" placeholder="https://openrouter.ai/api/v1"/>
+            <label class="lbl">API Key（输入新密钥会追加，不删除旧密钥）</label>
+            <input id="connKey" type="password" autocomplete="new-password"
+                   placeholder="sk-... 输入后保存，旧密钥会保留并可在下方切换"/>
+            <div id="connKeyList" class="keylist"></div>
+            <p id="connKeyHint" class="hint"></p>
+            <div class="row wrap">
+              <button id="btnSaveConnQuick" class="btn primary">保存</button>
+              <span class="cap">立即保存当前 API 地址与密钥，并重新拉取模型列表。</span>
+            </div>
+            <div class="row2">
+              <div><label class="lbl">超时（秒）</label><input id="connTimeout" type="number" min="10" step="10"/></div>
+              <div><label class="lbl">HTTP 代理（可空）</label><input id="connProxy" type="text" placeholder="http://127.0.0.1:7890"/></div>
+            </div>
+            <label class="check"><input id="connMock" type="checkbox"/> 离线模拟（不发出任何网络请求，译本为占位文本）</label>
+          </div>
+          <div>
+            <label class="lbl">主模型</label>
+            <div class="row"><input id="connModel" type="text" list="connModelList" placeholder="openai/gpt-4o-mini"/><button id="btnFetchModels" class="btn">刷新模型列表</button></div>
+            <datalist id="connModelList"></datalist>
+            <div class="conn-models">
+              <div class="row wrap conn-model-head"><b>可用模型</b>
+                <span id="modelsMeta" class="muted"></span></div>
+              <div class="row wrap conn-model-tools">
+                <input id="modelFilter" type="text" placeholder="筛选模型 ID / 名称" style="max-width:260px"/>
+                <label class="check inline"><input id="visionOnly" type="checkbox"/> 只看可识图模型</label>
+                <button id="btnFetchModels2" class="mini">在线重新拉取</button>
+              </div>
+              <div id="modelsList" class="models conn-model-list"></div>
+            </div>
+            <div id="connModelWarn" class="notice" hidden></div>
+            <label class="lbl">视觉模型</label>
+            <input id="connVisionModel" type="text" list="connVisionList" placeholder="留空 = 主模型"/>
+            <datalist id="connVisionList"></datalist>
+            <select id="connVisionSelect" class="modelsel"><option value="">仅列出支持图片输入的模型…</option></select>
+            <div class="row2">
+              <div><label class="lbl">输入单价 USD / 1K tokens</label><input id="connPriceIn" type="number" step="0.000001" min="0"/></div>
+              <div><label class="lbl">输出单价 USD / 1K tokens</label><input id="connPriceOut" type="number" step="0.000001" min="0"/></div>
+            </div>
+          </div>
+        </div>
+        <div class="local-model-block">
+          <div class="row wrap local-head">
+            <b>本地模型</b>
+            <span class="cap">独立于联网服务商，可与联网模型同时保存、同时使用。</span>
+          </div>
+          <div class="local-enable-line">
+            <label class="check inline"><input id="connLocalEnabled" type="checkbox"/> 启用本地模型</label>
+            <label class="check inline"><input id="connLocalAutoReview" type="checkbox"/> 模板学习时自动预检</label>
+          </div>
+          <p class="cap local-duty-note">文档预处理、段落切分、人名/地名提取主要由本地模型承担；它也会粗检联网译文。自动预检是可选项，默认关闭；开启后按本机速度、排队长度和联网负载动态让出，本地接近饱和时不再接新任务，避免拖慢总时间。</p>
+          <div class="grid2">
+            <div>
+              <label class="lbl">本地 API 地址（通常需含 /v1）</label>
+              <input id="connLocalBaseUrl" type="text" placeholder="http://127.0.0.1:11434/v1"/>
+              <div class="row wrap">
+                <button id="btnScanLocal" class="mini">扫描本机模型</button>
+                <select id="localScanSelect" style="max-width:420px"><option value="">扫描本机常见端口（Ollama / LM Studio / vLLM…）</option></select>
+                <button id="btnUseLocal" class="mini">使用选中端点</button>
+              </div>
+              <label class="lbl">本地模型</label>
+              <input id="connLocalModel" type="text" list="connLocalModelList" placeholder="本地模型 ID"/>
+              <datalist id="connLocalModelList"></datalist>
+              <div class="row wrap">
+                <select id="connLocalModelSelect" class="modelsel" style="max-width:360px"><option value="">从本机模型列表选择…</option></select>
+                <button id="btnFetchLocalModels" class="btn">刷新本地模型</button>
+                <span id="localModelsMeta" class="cap"></span>
+              </div>
+            </div>
+            <div>
+              <label class="lbl">本地 API Key（可空）</label>
+              <input id="connLocalKey" type="password" autocomplete="new-password" placeholder="多数本机端点不需要"/>
+              <label class="check"><input id="connLocalClearKey" type="checkbox"/> 清除已保存的本地密钥</label>
+              <div class="row2">
+                <div><label class="lbl">本地超时（秒）</label><input id="connLocalTimeout" type="number" min="10" step="10"/></div>
+              </div>
+              <p id="connLocalHint" class="hint"></p>
+            </div>
+          </div>
+        </div>
+        <div class="row wrap">
+          <button id="btnSaveConn" class="btn primary">保存连接设置</button>
+          <button id="btnTestConn" class="btn">测试连接（模型列表）</button>
+          <button id="btnTestChat" class="btn">测试真实模型调用</button>
+        </div>
+        <div id="connOut" class="out"></div>
+      </section>
+
+    </main>
+  </div>
+  <div id="appConfirm" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="appConfirmTitle">
+      <h3 id="appConfirmTitle">确认操作</h3>
+      <p id="appConfirmText"></p>
+      <div class="modal-actions">
+        <button id="appConfirmCancel" class="btn" type="button">取消</button>
+        <button id="appConfirmOk" class="btn danger" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+  <div id="ocrJobModal" class="modal-backdrop incoming-backdrop" hidden>
+    <div class="modal-card incoming-card" role="dialog" aria-modal="true" aria-labelledby="ocrJobModalTitle">
+      <div class="incoming-head">
+        <span id="ocrJobModalBadge" class="incoming-badge">EPUB</span>
+        <div class="incoming-titles">
+          <h3 id="ocrJobModalTitle">已选中电子书</h3>
+          <div id="ocrJobModalName" class="incoming-filename"></div>
+        </div>
+      </div>
+      <p id="ocrJobModalDesc" class="incoming-desc">请选择后续操作：</p>
+      <div class="incoming-actions">
+        <button id="ocrJobBtnResume" class="btn primary incoming-btn" type="button" hidden>
+          <span class="incoming-btn-title">继续识别</span>
+          <small class="incoming-btn-sub">从上次断点或检查点续跑</small>
+        </button>
+        <button id="ocrJobBtnMonitor" class="btn incoming-btn" type="button" hidden>
+          <span class="incoming-btn-title">切换监控进度</span>
+          <small class="incoming-btn-sub">在上方进度条与日志区实时跟踪</small>
+        </button>
+        <button id="ocrJobBtnStop" class="btn danger incoming-btn" type="button" hidden>
+          <span class="incoming-btn-title">取消该识别任务</span>
+          <small class="incoming-btn-sub">安全中止当前识别并保留已完成页</small>
+        </button>
+        <button id="ocrJobBtnImport" class="btn primary incoming-btn" type="button">
+          <span class="incoming-btn-title">导入工作台</span>
+          <small class="incoming-btn-sub">进入本地项目开始翻译与审阅</small>
+        </button>
+        <button id="ocrJobBtnOpenWith" class="btn incoming-btn" type="button">
+          <span class="incoming-btn-title">用默认应用打开文件</span>
+          <small class="incoming-btn-sub">使用本机关联的 EPUB 阅读器打开</small>
+        </button>
+        <button id="ocrJobBtnFolder" class="btn incoming-btn" type="button">
+          <span class="incoming-btn-title">打开所在文件夹 / 下载</span>
+          <small class="incoming-btn-sub">在文件管理器中定位或另存 EPUB</small>
+        </button>
+        <button id="ocrJobBtnCancel" class="btn incoming-btn" type="button">取消</button>
+      </div>
+    </div>
+  </div>
+  <footer id="statusbar" class="statusbar">
+    <div class="sb-item"><span class="sb-k">模型</span><b id="sbModel">—</b></div>
+    <div class="sb-item sb-task"><span class="sb-k">任务</span><span id="sbTask">空闲</span>
+      <span class="sbprogress"><i id="sbTaskBar"></i></span></div>
+    <div class="sb-item"><span class="sb-k">速率</span><b id="sbRate">—</b></div>
+    <div class="sb-item"><span class="sb-k">累计</span><b id="sbTokens">—</b><span id="sbCost" class="sb-cost"></span></div>
+  </footer>
+</div>
+<div id="aiUnitOverlay" class="ai-unit-overlay" hidden>
+  <div class="ai-unit-card">
+    <button id="btnAiUnitClose" class="ai-unit-close" type="button" aria-label="关闭">×</button>
+    <h3>原文段落</h3>
+    <div id="aiUnitMeta" class="cap"></div>
+    <div class="ai-unit-section"><div class="ai-unit-label">原文</div><div id="aiUnitSource" class="ai-unit-text"></div></div>
+    <div class="ai-unit-section"><div class="ai-unit-label">译文</div><div id="aiUnitTranslation" class="ai-unit-text"></div></div>
+  </div>
+</div>
+<div id="dictPopup" class="dict-popup" hidden>
+  <button id="dictClose" class="dict-close" type="button" aria-label="关闭">×</button>
+  <div id="dictHead" class="dict-head"></div>
+  <div id="dictModes" class="dict-modes" hidden>
+    <button id="btnDictDefinition" class="dict-mode" type="button">英文词典</button>
+    <button id="btnDictChinese" class="dict-mode" type="button">英汉词典</button>
+  </div>
+  <div id="dictBody" class="dict-body"></div>
+</div>
+<script src="/static/tips.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

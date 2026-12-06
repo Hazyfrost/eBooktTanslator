@@ -8,70 +8,85 @@ icon是用procreate画的。
 
 
 
+## 核心特性与近期更新
+
+- **防审查篡改与翻译完整性校验**（`app/integrity.py`、`app/rules.py`）：内置学术/文献忠实翻译协议并保护前缀缓存；支持 4 类异常分类、流式回滚、400/403/451 零重试、单块前文剥离裸发重试、按 `fallback_models` 单块多模型降级，以及防历史上下文污染与 `policy_blocked.jsonl` 隔离记录。
+- **短段动态合并与并发调度**：自动将短段落动态打包合并发送，降低 API 请求次数；并发窗口内实时同步落盘进度、Token 消耗与缓存命中统计；对序数上标（如法语 `1er`）与行内斜体等标记丢失提供安全降级，仅在连续多次真实网络/模型请求失败时触发熔断暂停。
+- **多端启动与体验优化**：引入 `summary.json` 项目摘要缓存加速多书冷启动；Android 离线版加固引擎拉起、错误重试与后台恢复；Linux 入口支持 `/api/status` 快速就绪探测。
+
 ## 仓库目录结构
 
 ```
 .
-├── app/                 # 后端与前端
-├── native_window/       # Windows 原生窗口宿主
-├── mobile/              # Android 轻客户端
-├── mobile-offline/      # Android 离线版(Chaquopy)
-├── packaging/           # 打包配置
-├── scripts/             # 脚本与校验
-├── assets/              # 图标
-├── docs/                # 文档
-├── build_release.ps1
-├── build_exe.py
-├── launcher.py
-├── run.py
-├── run_native.py
-├── start_linux.sh
+├── app/                 # FastAPI 后端、翻译管线与 Web 前端
+├── native_window/       # Windows 原生 WebView2 窗口宿主
+├── mobile/              # Android 离线版（Chaquopy + WebView）
+├── packaging/           # Linux 等平台打包入口与配置
+├── scripts/             # 打包、同步与校验脚本
+├── assets/              # 应用图标
+├── launcher.py          # Windows 托盘启动器源码
+├── run.py               # 本地服务统一启动入口
 ├── Dockerfile
-├── docker-compose.yml
 ├── requirements.txt
 └── pyproject.toml
 ```
 
-## 依赖安装
+## 快速开始
 
 需要 Python >= 3.11：
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv
+# Windows:
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+# Linux / macOS:
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
-Windows直接运行：
+### Windows 运行与打包
+
+直接启动本地工作台：
 
 ```powershell
-python run_native.py
+.venv\Scripts\python.exe run.py
 ```
 
-或打包（含 zip 包）：
+打包干净的 Windows 发行版（不含本机 `.venv` 与个人数据，附带 `首次安装依赖.bat`）：
 
 ```powershell
-.\build_release.ps1 -Target windows -PackageZip
+.venv\Scripts\python.exe scripts/package_release.py
 ```
 
-Linux直接运行：
+### Linux 运行与打包
+
+安装并启动：
 
 ```bash
-./start_linux.sh
+./scripts/install_linux.sh
+```
+
+或打包干净的 Linux 源码发行包：
+
+```bash
+python3 scripts/pack_linux_bundle.py
 ```
 
 或使用 Docker：
 
 ```bash
-docker compose up
+docker build -t ebook-translator .
+docker run -p 8765:8765 ebook-translator
 ```
 
-Android打包（全部 ABI）：
+### Android 离线版打包
 
 ```powershell
-.\build_release.ps1 -Target android -Abi all
+.\mobile\build_apk.ps1 -Abi arm64-v8a
 ```
 
-打包前需通过环境变量指定 SDK / JDK / Gradle：
+打包前需通过环境变量指定构建工具链：
 
 - `ANDROID_SDK_ROOT`
 - `JAVA_HOME`
-- `GRADLE_HOME`
+- `PYTHON`（可选，默认 `python`）
+

@@ -7,6 +7,7 @@ detectable instead of silent.
 """
 from __future__ import annotations
 
+import copy
 import json
 import posixpath
 import re
@@ -20,7 +21,7 @@ from urllib.parse import unquote
 
 from lxml import etree
 
-from . import config
+from . import config, footnotes
 from .manuscript import Document, Manuscript, NoteLink, Slot, Unit
 from .store import PROJECT_MARKER
 
@@ -780,11 +781,34 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
                 report["translator_notes"] += 1
             if unit.translation is None:
                 continue
-            if not _apply_unit(root, s, unit):
+            # Footnote-aware write-back: a paragraph whose labels were piled at
+            # the end (or duplicated inline) still has every label in its plain
+            # text, so realign it onto the exact slot boundaries before writing.
+            # The live unit is never mutated here: only a throwaway copy is.
+            write_unit = unit
+            if footnotes.detect_misplaced_footnotes(unit):
+                aligned, ok = footnotes.align_text_by_footnote_anchors(
+                    unit, unit.translation_plain())
+                if ok:
+                    write_unit = copy.copy(unit)
+                    write_unit.translation = aligned
+                    write_unit.downgraded = False
+            if not _apply_unit(root, s, write_unit):
+                plain = write_unit.translation_plain()
+                # Second chance before collapsing everything into slot 0: split
+                # the plain text at its inline footnote anchors and write each
+                # chunk into its own slot. A successful realignment is not a
+                # degradation, so it is not reported as downgraded.
+                aligned, ok = footnotes.align_text_by_footnote_anchors(unit, plain)
+                if ok:
+                    probe = copy.copy(unit)
+                    probe.translation = aligned
+                    if _apply_unit(root, s, probe):
+                        report["translated"] += 1
+                        continue
                 report["marker_failures"].append(unit.unit_id)
                 report["downgraded"].append(unit.unit_id)
                 unit.downgraded = True
-                plain = unit.translation_plain()
                 for k, (node, which) in enumerate(s.slots):
                     # Re-exporting from an already marked file (backlinks,
                     # translator notes) can expose extra text nodes. Those are

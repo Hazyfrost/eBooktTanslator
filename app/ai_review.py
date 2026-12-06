@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
-from . import glossary, rules, speed, store
+from . import footnotes, glossary, rules, speed, store
 from .manuscript import MARKER_RE
 
 SYSTEM = """你是专业书籍的中文审校编辑。你会收到一本书若干段落的原文与当前译文。
@@ -483,6 +483,16 @@ def _write_plain_translation(unit: Any, text: str) -> None:
                 body = ""
             parts.append(f"⟦{slot.index}⟧{body}")
         unit.translation = "".join(parts)
+        unit.downgraded = False
+        unit.status = "translated"
+        return
+
+    # Footnote-aware step before any proportional split: if the replacement
+    # still carries the footnote labels inline, map each chunk back onto its
+    # exact slot instead of guessing by character count.
+    aligned, ok = footnotes.align_text_by_footnote_anchors(unit, clean)
+    if ok:
+        unit.translation = aligned
         unit.downgraded = False
         unit.status = "translated"
         return

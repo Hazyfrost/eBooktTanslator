@@ -5,7 +5,7 @@ import re
 from collections import Counter
 from typing import Any
 
-from . import foreign, languages
+from . import footnotes, foreign, languages
 from .glossary import consistency_report, term_coverage
 from .llm import cost_of
 from .manuscript import Manuscript
@@ -227,6 +227,10 @@ def run_checks(ms: Manuscript, items: list[Any],
         "number_mismatch": number_mismatch[:50],
         "negation_suspects": negation_suspects[:50],
         "downgraded_units": build_report.get("downgraded", [])[:50],
+        # Hint only: paragraphs whose footnote labels are piled at the end or
+        # duplicated inline. Never rewrites a translation by itself.
+        "misplaced_footnotes": [info for u in ms.all_units()
+                                if (info := footnotes.detect_misplaced_footnotes(u))][:50],
         "unparsed_documents": build_report.get("unparsed", []),
         "note_links": verify_report.get("note_links", 0),
         "valid_links": verify_report.get("valid_links", 0),

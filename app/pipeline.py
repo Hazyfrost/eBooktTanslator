@@ -1,6 +1,7 @@
 """Stage-1 orchestration: trial, whole-book translation, feedback, export, re-import."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
@@ -13,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from . import (batch_runner, batching, chinese, config, connections, context, epub_io, facts, foreign, formats,
+from . import (batch_runner, batching, chinese, config, connections, context, epub_io, facts, footnotes, foreign, formats,
                glossary, languages, images as image_mod, names, outline, parallel, qa,
                termref, references, rules, speed, store, templates, termbook, usage)
 try:
@@ -177,6 +178,19 @@ def _downgrade_markers(unit: Any, text: str) -> tuple[str, bool]:
     superscript locked residue is dropped, and important locked slots such as a
     footnote "[12]" or a URL are kept verbatim."""
     if rules.validate_markers(unit, text):
+        return text, False
+    # Footnote-aware first step: if the model kept the inline footnote labels as
+    # plain text, split the paragraph at those anchors and map each chunk back
+    # onto its exact slot. Zero model cost, no end-piled markers.
+    aligned, ok = footnotes.align_text_by_footnote_anchors(unit, text)
+    if ok:
+        return aligned, True
+    # A paragraph whose footnote slots sit mid-prose must never be collapsed
+    # into slot 0: that is exactly what piles every label at the paragraph end.
+    # Returning the raw text lets the caller's marker-retry prompt make the
+    # model restore ⟦n⟧ instead. Non-footnote cases (French "1er", italics)
+    # keep the original degradation below.
+    if footnotes.has_mid_prose_footnotes(unit):
         return text, False
     unlocked = [s for s in unit.slots if not s.locked]
     # Keep the prose in the first unlocked slot, drop ordinal/superscript locked
@@ -1978,9 +1992,12 @@ class Pipeline:
         return [u for u in self.ms.all_units() if u.translation is not None]
 
     def create_revision(self, fb: FeedbackRequest) -> dict[str, Any]:
+        fn_mode = footnotes.is_footnote_alignment_feedback(fb.comment)
         unit = self._locate_unit(fb)
-        if unit is None:
+        if unit is None and not (fn_mode and fb.scope == "book"):
             raise ValueError("无法定位所选文本对应的单元，请直接在阅读界面选中该段")
+        if fn_mode:
+            return self._create_footnote_revision(fb, unit)
         self.adapter.notice = self._collect_notice
         targets = self._scope_units(fb, unit)
         limit = 1 if fb.scope == "unit" else (20 if fb.scope in {"chapter", "term"} else 50)
@@ -2017,6 +2034,97 @@ class Pipeline:
                         for n, (uid, text) in enumerate(list(proposals.items())[:5])],
         }
 
+    # ---------- footnote marker realignment (book-wide revision) ----------
+
+    FOOTNOTE_LLM_CAP = 200
+
+    def _create_footnote_revision(self, fb: FeedbackRequest, unit: Any) -> dict[str, Any]:
+        """Book/chapter/term/unit-wide repair of misplaced footnote markers.
+
+        Two tiers, cheapest first: a local exact anchor alignment (0 tokens) for
+        paragraphs that still carry the labels inline, then a model re-alignment
+        for paragraphs whose labels were all piled at the end. The 50-unit cap
+        of ordinary feedback does not apply: a whole-book scan must reach every
+        broken paragraph.
+        """
+        self.adapter.notice = self._collect_notice
+        # ``_scope_units`` bails out on ``unit is None``; a book-wide repair has
+        # no located unit, so scan every translated unit directly.
+        if fb.scope == "book" or unit is None:
+            scope_units = [u for u in self.ms.all_units() if u.translation is not None]
+        else:
+            scope_units = self._scope_units(fb, unit)
+        targets = [u for u in scope_units
+                   if u.translation is not None
+                   and footnotes.detect_misplaced_footnotes(u)]
+        proposals: dict[str, str] = {}
+        errors: list[dict[str, str]] = []
+        anchor_fixed = 0
+        llm_fixed = 0
+        llm_cap = self.FOOTNOTE_LLM_CAP
+        llm_calls = 0
+        for u in targets:
+            aligned, ok = footnotes.align_text_by_footnote_anchors(
+                u, u.translation_plain())
+            if ok:
+                # Probe on a throwaway copy: the live unit is only touched by
+                # accept_revision, never by a dry run.
+                probe = copy.copy(u)
+                probe.translation = aligned
+                probe.downgraded = False
+                if footnotes.detect_misplaced_footnotes(probe) is None:
+                    proposals[u.unit_id] = aligned
+                    anchor_fixed += 1
+                    continue
+            if llm_calls >= llm_cap:
+                continue
+            llm_calls += 1
+            try:
+                proposals[u.unit_id] = self.translate_unit(
+                    u, footnotes.build_footnote_realign_instruction(u, fb.comment))
+                llm_fixed += 1
+            except Exception as exc:
+                errors.append({"unit_id": u.unit_id, "error": str(exc)})
+        located = unit.unit_id if unit else (targets[0].unit_id if targets else "")
+        if not targets:
+            return {
+                "revision_id": "", "located_unit": located,
+                "target_count": 0, "proposal_count": 0, "truncated": False,
+                "errors": [], "applied": False, "samples": [],
+                "notice": {"message": "已扫描所选范围，未发现注释标记错位或堆在段末的段落。"},
+            }
+        rev = {
+            "revision_id": datetime.now().strftime("%Y%m%d-%H%M%S-%f"),
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "feedback": fb.model_dump(),
+            "located_unit": located,
+            "target_count": len(targets),
+            "proposal_count": len(proposals),
+            "truncated": False,
+            "proposals": proposals,
+            "errors": errors,
+            "applied": False,
+            "footnote_mode": True,
+            "anchor_fixed": anchor_fixed,
+            "llm_fixed": llm_fixed,
+        }
+        path = store.p_revisions(self.ms.book_id)
+        all_revs = store.read_json(path, [])
+        all_revs.append(rev)
+        store.save_json(path, all_revs)
+        return {
+            "revision_id": rev["revision_id"], "located_unit": located,
+            "target_count": len(targets), "proposal_count": len(proposals),
+            "truncated": False, "errors": errors, "applied": False,
+            "anchor_fixed": anchor_fixed, "llm_fixed": llm_fixed,
+            "notice": {"message": (
+                f"注释位置扫描完成：发现 {len(targets)} 处错位"
+                f"（本地精确归位 {anchor_fixed} 处，模型重对齐 {llm_fixed} 处），"
+                "点击「接受修订」即可应用。")},
+            "samples": [{"index": n + 1, "translation": re.sub(r"⟦\d+⟧", "", text)[:300]}
+                        for n, (uid, text) in enumerate(list(proposals.items())[:5])],
+        }
+
     def accept_revision(self, revision_id: str, accept: bool = True) -> dict[str, Any]:
         revs: list[dict[str, Any]] = store.read_json(store.p_revisions(self.ms.book_id), [])
         rev = next((r for r in revs if r["revision_id"] == revision_id), None)
@@ -2031,6 +2139,10 @@ class Pipeline:
                 if u:
                     u.translation = text
                     u.status = "translated"
+                    # A proposal that restores every ⟦n⟧ marker is no longer a
+                    # degraded paragraph; keep the flag honest for QA/export.
+                    if rules.validate_markers(u, text):
+                        u.downgraded = False
             self._save(force=True)
         rev["applied"] = accept
         store.save_json(store.p_revisions(self.ms.book_id), revs)

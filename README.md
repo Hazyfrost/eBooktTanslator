@@ -19,7 +19,6 @@ icon是用procreate画的。
 ```
 .
 ├── app/                 # FastAPI 后端、翻译管线与 Web 前端
-├── native_window/       # Windows 原生 WebView2 窗口宿主
 ├── mobile/              # Android 离线版（Chaquopy + WebView）
 ├── packaging/           # Linux 等平台打包入口与配置
 ├── scripts/             # 打包、同步与校验脚本

@@ -32,7 +32,7 @@ icon是用procreate画的。
 └── pyproject.toml
 ```
 
-## 快速开始
+## 安装依赖
 
 需要 Python >= 3.11：
 
@@ -44,9 +44,7 @@ python -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-### Windows 运行
-
-直接启动本地工作台：
+### Windows 运行：
 
 ```powershell
 .venv\Scripts\python.exe run.py
@@ -54,9 +52,7 @@ python -m venv .venv
 
 
 
-### Linux 运行
-
-安装并启动：
+### Linux 运行：
 
 ```bash
 ./scripts/install_linux.sh

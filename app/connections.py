@@ -372,6 +372,35 @@ def key_id(key: str) -> str:
     return hashlib.sha256(str(key or "").encode("utf-8")).hexdigest()[:12]
 
 
+def _clean_models(value: Any) -> list[str]:
+    """Normalise a model list: accept str/list, strip, drop blanks, de-dupe (order kept)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        raw = [value]
+    elif isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            item = str(item or "")
+        mid = item.strip()
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        out.append(mid)
+    return out
+
+
+def fallback_models(saved: dict[str, Any] | None = None) -> list[str]:
+    """Saved fallback model chain; legacy configs without the field resolve to []."""
+    data = saved if isinstance(saved, dict) else _saved()
+    return _clean_models(data.get("fallback_models"))
+
+
 def _key_rows(saved: dict[str, Any]) -> list[dict[str, Any]]:
     """Stable masked-list metadata for saved API keys (legacy single key migrates lazily)."""
     raw = saved.get("api_keys")
@@ -435,6 +464,9 @@ def save(payload: dict[str, Any]) -> dict[str, Any]:
         "base_url": str(payload.get("base_url") or "").strip().rstrip("/"),
         "model": str(payload.get("model") or "").strip(),
         "vision_model": str(payload.get("vision_model") or "").strip(),
+        "fallback_models": _clean_models(
+            payload["fallback_models"] if "fallback_models" in payload
+            else cur.get("fallback_models")),
         "timeout": float(payload.get("timeout") or 120),
         "mock": bool(payload.get("mock", False)),
         "proxy": str(payload.get("proxy") or "").strip(),
@@ -513,6 +545,7 @@ def effective() -> dict[str, Any]:
         "key_source": key_source,
         "model": model,
         "vision_model": s.get("vision_model", "") or model,
+        "fallback_models": _clean_models(s.get("fallback_models")),
         "timeout": float(s.get("timeout") or os.getenv("OPENAI_TIMEOUT", config.OPENAI_TIMEOUT)),
         "mock": bool(s.get("mock", False)),
         "proxy": s.get("proxy") or os.getenv("ET_HTTP_PROXY", ""),
@@ -651,6 +684,7 @@ def public_config() -> dict[str, Any]:
         "has_key": bool(e["api_key"]), "key_source": e["key_source"],
         "key_optional": keyless_local(e["provider"], e["base_url"]),
         "model": e["model"], "vision_model": s.get("vision_model", ""),
+        "fallback_models": _clean_models(s.get("fallback_models")),
         "timeout": e["timeout"], "mock": bool(s.get("mock", False)),
         "proxy": e["proxy"], "site_url": e["site_url"], "site_title": e["site_title"],
         "price_in": e["price_in"], "price_out": e["price_out"],

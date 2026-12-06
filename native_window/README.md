@@ -1,4 +1,4 @@
-﻿# Native window host
+# Native window host
 
 `EbookTranslatorWindow.exe` 是一个无边框 WinForms + WebView2 宿主，加载
 `http://127.0.0.1:8765/`，由页面顶部标题栏提供拖动与最小化/最大化/关闭按钮。

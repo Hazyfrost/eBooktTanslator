@@ -33,7 +33,7 @@ def _wait_ready(url: str, timeout: float = 15.0) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     while time.monotonic() < deadline:
         try:
-            with opener.open(url + "/api/health", timeout=1.0) as resp:
+            with opener.open(url + "/api/status", timeout=1.0) as resp:
                 if resp.status == 200:
                     return True
         except Exception:

@@ -19,10 +19,19 @@ from typing import Any, Protocol
 import httpx
 
 from . import connections, languages
-
-
-class LLMError(RuntimeError):
-    pass
+from .integrity import (
+    LLMError,
+    ContentPolicyError,
+    LengthTruncatedError,
+    TransientAPIError,
+    EmptyOutputError,
+    IntegrityViolationError,
+    extract_finish_reasons,
+    is_content_policy_http_error,
+    classify_completion_outcome,
+    strip_thinking,
+    StreamFrameBuffer,
+)
 
 
 class LLMCapacityError(LLMError):
@@ -84,6 +93,7 @@ class LLMResult:
     http_status: int = 0
     # "stop" | "length" | "content_filter" | "" -- callers reject "length".
     finish_reason: str = ""
+    native_finish_reason: str = ""
 
 
 class Adapter(Protocol):
@@ -297,6 +307,7 @@ class OpenAIAdapter:
         headers = connections.extra_headers(self.e)
         last: Exception | None = None
         transient = (408, 429, 500, 502, 503, 504)
+        stream = bool(body.get("stream"))
         # nullcontext keeps the original block structure while reusing one
         # pooled client, so retries and concurrency both share the connection.
         with nullcontext(self._client()) as client:
@@ -315,6 +326,8 @@ class OpenAIAdapter:
                     kwargs: dict[str, Any] = {"headers": headers, "json": body}
                     if timeout:
                         kwargs["timeout"] = timeout
+                    if stream:
+                        return self._stream_request(client, url, kwargs, meta)
                     resp = client.post(url, **kwargs)
                 except (httpx.HTTPError, RuntimeError) as exc:
                     # abort() closes the client under our feet; that is a
@@ -347,6 +360,15 @@ class OpenAIAdapter:
                     meta["timed_out"] = True
                 text = resp.text or ""
                 low = text.lower()
+
+                # --- Content-policy HTTP block (BEFORE any downgrade) ------
+                if status in (400, 403, 451) and is_content_policy_http_error(status, text):
+                    raise ContentPolicyError(
+                        _friendly(status, text, body.get("model", "")),
+                        http_status=status,
+                        model=body.get("model", "") or self.model,
+                        raw_detail=text,
+                    )
 
                 # --- HTTP 400 adaptive downgrade ---------------------------
                 if status == 400:
@@ -436,6 +458,7 @@ class OpenAIAdapter:
                         "任务已安全暂停，已翻译内容不会丢失，处理后点「继续未完成的单元」即可。",
                         kind="quota")
                 if status in transient and attempt + 1 < self.max_attempts:
+                    # 429/5xx are transient: retried via backoff below.
                     if status == 429:
                         retry_after = 0.0
                         try:
@@ -467,6 +490,73 @@ class OpenAIAdapter:
                     raise LLMError(f"端点返回的不是 JSON：{text[:200]}") from exc
         raise LLMError(f"网络请求失败：{last}")
 
+    def _stream_request(self, client: httpx.Client, url: str,
+                        kwargs: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
+        """Consume an SSE stream via StreamFrameBuffer; return a synthetic
+        response dict shaped like a non-streamed completion."""
+        buf = StreamFrameBuffer()
+        tokens_out = 0
+        model_name = ""
+        with client.stream("POST", url, **kwargs) as resp:
+            status = resp.status_code
+            meta["http_status"] = status
+            if status >= 400:
+                text = resp.read().decode("utf-8", "replace")
+                if status in (400, 403, 451) and is_content_policy_http_error(status, text):
+                    raise ContentPolicyError(
+                        _friendly(status, text, ""),
+                        http_status=status,
+                        model=self.model,
+                        raw_detail=text,
+                    )
+                if status == 402 or self._quota_text(text):
+                    raise LLMQuotaError(
+                        f"账户额度不足（HTTP {status}）：{text[:180]}", kind="quota")
+                if status == 429:
+                    meta["rate_limited"] = True
+                    with self._rate_lock:
+                        self._rate_limit_events += 1
+                    raise TransientAPIError(
+                        f"HTTP 429 during stream: {text[:180]}", http_status=status)
+                if status in (408, 500, 502, 503, 504):
+                    raise TransientAPIError(
+                        f"HTTP {status} during stream: {text[:180]}", http_status=status)
+                raise LLMError(_friendly(status, text, self.model))
+            for line in resp.iter_lines():
+                if not line:
+                    continue
+                if line.startswith("data:"):
+                    line = line[5:].strip()
+                if not line or line == "[DONE]":
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                model_name = chunk.get("model") or model_name
+                usage = chunk.get("usage") or {}
+                if usage.get("completion_tokens"):
+                    tokens_out = int(usage["completion_tokens"])
+                for choice in chunk.get("choices") or []:
+                    delta = choice.get("delta") or {}
+                    piece = delta.get("content")
+                    if isinstance(piece, list):
+                        piece = "".join(str(p.get("text", "")) for p in piece
+                                        if isinstance(p, dict))
+                    fr = choice.get("finish_reason") or ""
+                    nfr = choice.get("native_finish_reason") or ""
+                    buf.feed(str(piece or ""), fr, nfr)
+        text = buf.finalize(model=self.model, tokens_out=tokens_out)
+        return {
+            "model": model_name or self.model,
+            "choices": [{
+                "message": {"content": text},
+                "finish_reason": "stop",
+                "native_finish_reason": "",
+            }],
+            "usage": {"completion_tokens": tokens_out},
+        }
+
     @staticmethod
     def _content(data: dict[str, Any]) -> str:
         try:
@@ -475,6 +565,8 @@ class OpenAIAdapter:
             raise LLMError(f"响应缺少 choices[0].message.content：{str(data)[:200]}") from exc
         if isinstance(content, list):  # some gateways return content parts
             content = "".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
+        # Never substitute reasoning_content for visible content: doing so
+        # would leak hidden chain-of-thought into the translation.
         return str(content or "")
 
     @staticmethod
@@ -513,16 +605,34 @@ class OpenAIAdapter:
     def _call(self, body: dict[str, Any], purpose: str,
               timeout: float | None = None,
               raw_response: bool = False) -> LLMResult:
-        data = self._post(body, timeout=timeout)
-        if self._needs_reasoning_retry(data):
-            retry = self._reasoning_retry_body(body)
+        thinking_disabled = "thinking" in body
+        attempt = 0
+        while True:
+            attempt += 1
             try:
-                second = self._post(retry, timeout=timeout)
-            except LLMError:
-                second = None
-            if second is not None and not self._needs_reasoning_retry(second):
-                data = second
-        return self._result(data, purpose, raw_response=raw_response)
+                data = self._post(body, timeout=timeout)
+            except TransientAPIError:
+                if attempt >= self.max_attempts:
+                    raise
+                wait = 1.5 * attempt + random.uniform(0.15, 0.85)
+                self._sleep(wait, "server")
+                continue
+            if (not thinking_disabled) and self._needs_reasoning_retry(data):
+                retry = self._reasoning_retry_body(body)
+                try:
+                    second = self._post(retry, timeout=timeout)
+                except LLMError:
+                    second = None
+                if second is not None and not self._needs_reasoning_retry(second):
+                    data = second
+            try:
+                return self._result(data, purpose, raw_response=raw_response)
+            except TransientAPIError:
+                if attempt >= self.max_attempts:
+                    raise
+                wait = 1.5 * attempt + random.uniform(0.15, 0.85)
+                self._sleep(wait, "server")
+                continue
 
     def _result(self, data: dict[str, Any], purpose: str,
                 raw_response: bool = False) -> LLMResult:
@@ -533,7 +643,17 @@ class OpenAIAdapter:
         cached = (details.get("cached_tokens") if isinstance(details, dict) else None)
         if cached is None:
             cached = (usage.get("cached_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
-        finish_reason = (data.get("choices") or [{}])[0].get("finish_reason") or ""
+        finish_reason, native_finish_reason = extract_finish_reasons(data)
+        tokens_out = int(usage.get("completion_tokens", 0) or usage.get("output_tokens", 0) or 0)
+        # Classify: raises ContentPolicyError / LengthTruncatedError /
+        # TransientAPIError / EmptyOutputError as appropriate; returns
+        # thinking-stripped content otherwise.
+        cleaned = classify_completion_outcome(
+            raw, finish_reason, native_finish_reason,
+            model=data.get("model", self.model) or self.model,
+            tokens_out=tokens_out,
+        )
+        raw = cleaned
         if raw_response:
             # Parse-bypass: never raise on invalid/truncated JSON; callers
             # inspect ``raw`` and ``finish_reason`` themselves.
@@ -546,7 +666,7 @@ class OpenAIAdapter:
         return LLMResult(
             payload=payload, raw=raw,
             tokens_in=int(usage.get("prompt_tokens", 0) or usage.get("input_tokens", 0) or 0),
-            tokens_out=int(usage.get("completion_tokens", 0) or usage.get("output_tokens", 0) or 0),
+            tokens_out=tokens_out,
             cached_tokens=int(cached or 0),
             model=data.get("model", self.model), purpose=purpose,
             elapsed_sec=float(meta.get("elapsed_sec", 0) or 0),
@@ -557,6 +677,7 @@ class OpenAIAdapter:
             timed_out=bool(meta.get("timed_out", False)),
             http_status=int(meta.get("http_status", 0) or 0),
             finish_reason=finish_reason,
+            native_finish_reason=native_finish_reason,
         )
 
     def complete(self, system: str, user: str, purpose: str = "translate",
@@ -564,13 +685,16 @@ class OpenAIAdapter:
                  max_tokens: int | None = None,
                  use_json_object: bool = True,
                  disable_thinking: bool = True,
-                 raw_response: bool = False) -> LLMResult:
+                 raw_response: bool = False,
+                 stream: bool = False) -> LLMResult:
         body: dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "system", "content": system},
                          {"role": "user", "content": user}],
             "temperature": 0.2,
         }
+        if stream:
+            body["stream"] = True
         with self._param_lock:
             if use_json_object and "response_format" not in self._disabled_params:
                 body["response_format"] = {"type": "json_object"}
@@ -604,6 +728,22 @@ class OpenAIAdapter:
         }
         return self._call(body, purpose)
 
+    def clone_with_model(self, model: str) -> "OpenAIAdapter":
+        """Build a sibling adapter for a single fallback model.
+
+        Reuses the same connection settings and retry budget so a per-unit
+        fallback does not pay a fresh handshake or lose the retry policy.
+        """
+        clone = OpenAIAdapter(
+            model=model,
+            vision_model=self.vision_model,
+            conn=self.e,
+            max_attempts=self.max_attempts,
+        )
+        clone.notice = self.notice
+        clone.cancel = self.cancel
+        return clone
+
 
 class MockAdapter:
     """Deterministic offline stub: preserves markers, never contacts the network."""
@@ -629,6 +769,12 @@ class MockAdapter:
         # terminology hits, so the stub's vocabulary follows the book language.
         self.source_language = languages.normalize_code(source_language)
         self.DEMO_TERMS = languages.demo_terms(self.source_language)
+
+    def clone_with_model(self, model: str) -> "MockAdapter":
+        clone = MockAdapter(self.source_language)
+        clone.notice = self.notice
+        clone.cancel = self.cancel
+        return clone
 
     def _mock_translate(self, text: str) -> str:
         """Deterministic DEMO_TERMS replacement + marker suffixing."""
@@ -672,7 +818,7 @@ class MockAdapter:
     def complete(self, system: str, user: str, purpose: str = "translate",
                  timeout: float | None = None, max_tokens: int | None = None,
                  use_json_object: bool = True, disable_thinking: bool = True,
-                 raw_response: bool = False) -> LLMResult:
+                 raw_response: bool = False, stream: bool = False) -> LLMResult:
         if purpose == "batch_json" or "<SOURCE_JSON>" in user:
             return self._batch_json(user, purpose)
         source = ""

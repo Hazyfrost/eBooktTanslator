@@ -20,7 +20,33 @@ OUT = ROOT / "release"
 NAME = f"ebook-translator-{VERSION}"
 DEST = OUT / NAME
 
-SKIP_NAMES = {"__pycache__", ".pytest_cache", ".mypy_cache", "node_modules"}
+BLANK_CONNECTION = {
+    "provider": "openrouter",
+    "base_url": "",
+    "model": "openai/gpt-4o-mini",
+    "fallback_models": [],
+    "vision_model": "",
+    "api_key": "",
+    "mock": False,
+    "proxy": "",
+    "local_enabled": False,
+    "local_base_url": "",
+    "local_model": "",
+    "local_api_key": "",
+    "site_url": "",
+    "site_title": "",
+}
+
+INSTALL_BAT = (
+    "@echo off\r\n"
+    'cd /d "%~dp0"\r\n'
+    "python -m venv .venv\r\n"
+    ".venv\\Scripts\\python.exe -m pip install -r requirements.txt\r\n"
+    "pause\r\n"
+)
+
+SKIP_NAMES = {"__pycache__", ".pytest_cache", ".mypy_cache", "node_modules",
+              "docs", "AGENTS.md", "HANDOFF.md", "handoff"}
 SKIP_SUFFIX = {".pyc", ".pyo", ".log"}
 BUILD_ONLY = {
     "pip", "setuptools", "pkg_resources", "PyInstaller", "pyinstaller",
@@ -45,85 +71,22 @@ def copy_tree(src: Path, dst: Path, ignore_all: bool = True) -> None:
                     ignore=ignore if ignore_all else None)
 
 
-def prune_venv(path: Path) -> None:
-    sp = path / "Lib" / "site-packages"
-    if not sp.is_dir():
-        return
-    for child in list(sp.iterdir()):
-        if child.name in BUILD_ONLY:
-            shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
-        elif any(child.name.startswith(b + "-") or child.name.startswith(b + ".")
-                 for b in BUILD_ONLY):
-            shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
-    scripts = path / "Scripts"
-    if scripts.is_dir():
-        for child in list(scripts.iterdir()):
-            if child.name.lower().startswith(("pip", "pyinstaller")):
-                child.unlink(missing_ok=True)
-
-
-def portable_project(src: Path, dst: Path) -> None:
-    copy_tree(src, dst)
-    # Derived caches and rollback history are not needed in a release.
-    for name in ("history", "report.json", "task.json", "outline.json",
-                 "outline_history.json", "term_hints.json"):
-        target = dst / name
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-        else:
-            target.unlink(missing_ok=True)
-    manuscript = dst / "manuscript.json"
-    if manuscript.is_file():
-        try:
-            data = json.loads(manuscript.read_text(encoding="utf-8"))
-            if data.get("source_epub"):
-                data["source_epub"] = "original.epub"
-            layout = data.get("layout")
-            if isinstance(layout, dict):
-                original = str(layout.get("original_container", "") or "")
-                if original:
-                    layout["original_container"] = Path(original).name
-            manuscript.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        except Exception:
-            pass
-
-
-def sanitize_connection(src: Path, dst: Path) -> None:
-    data = {}
-    try:
-        data = json.loads(src.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    data.update({
-        "provider": data.get("provider") or "openrouter",
-        "base_url": "",
-        "model": data.get("model") or "openai/gpt-4o-mini",
-        "vision_model": "",
-        "api_key": "",
-        "mock": False,
-        "proxy": "",
-        "local_enabled": False,
-        "local_base_url": "",
-        "local_model": "",
-        "local_api_key": "",
-        "site_url": "",
-        "site_title": "",
-    })
-    dst.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+def write_install_bat(path: Path) -> None:
+    path.write_bytes(INSTALL_BAT.encode("utf-8"))
 
 
 def write_readme(path: Path) -> None:
     path.write_text(
-        "电子书翻译台 0.3.0 — 发布版\n"
+        "电子书翻译台 0.3.0 发布说明\n"
         "==============================\n\n"
-        "启动：双击「电子书翻译台.exe」。\n\n"
-        "已包含：\n"
-        "- 本地项目：Communist Manifesto（已译 701 段）；\n"
-        "- 已训练好的模板；\n"
-        "- 除文件路径、API Key、API 地址外的默认翻译设置。\n\n"
-        "首次联网翻译前，请在「连接与模型」中填写自己的 API Key。\n"
-        "导入/导出路径、Calibre 路径等本机相关设置不会随发布版携带。\n"
-        "运行依赖已包含在 .venv 中；请勿删除该目录。\n",
+        "双击运行「电子书翻译台.exe」即可。\n\n"
+        "首次使用\n"
+        "1. 双击「首次安装依赖.bat」创建运行环境并安装依赖；\n"
+        "2. 打开程序后，在「设置 - 模型」中填写自己的 API Key 与接口地址。\n\n"
+        "说明\n"
+        "- 本发布包不含任何个人书目、模板或本机配置，全部为空白初始状态；\n"
+        "- 不含本机虚拟环境，需按第 1 步自行安装依赖；\n"
+        "- 如需 EPUB 转换，请自行安装 Calibre 并在设置中指定其路径。\n",
         encoding="utf-8")
 
 
@@ -167,31 +130,17 @@ def main() -> int:
         if src.is_file():
             shutil.copy2(src, DEST / name)
 
-    copy_tree(ROOT / ".venv", DEST / ".venv")
-    prune_venv(DEST / ".venv")
+    # NOTE: the local .venv is intentionally NOT packaged (it embeds absolute
+    # machine paths and is not portable). Users create it via 首次安装依赖.bat.
 
-    # Curated user data
+    # Blank, sanitized user data (no personal projects / templates / references)
     data_dst = DEST / "data"
     data_dst.mkdir(parents=True, exist_ok=True)
-    projects_dst = data_dst / "projects"
-    projects_dst.mkdir(parents=True, exist_ok=True)
-    keep_projects = {"Communist_Manifesto__Marx__Engels___z-li-f48bfc5763"}
-    for src in (ROOT / "data" / "projects").iterdir():
-        if src.is_dir() and src.name in keep_projects:
-            portable_project(src, projects_dst / src.name)
-    src = ROOT / "data" / "templates.json"
-    if src.is_file():
-        shutil.copy2(src, data_dst / "templates.json")
-    for name in ("references",):
-        src = ROOT / "data" / name
-        if src.is_dir():
-            copy_tree(src, data_dst / name)
-    defaults = ROOT / "data" / "default_settings.json"
-    if defaults.is_file():
-        shutil.copy2(defaults, data_dst / "default_settings.json")
-    sanitize_connection(ROOT / "data" / "connection.json", data_dst / "connection.json")
-    (data_dst / "projects").mkdir(exist_ok=True)
+    (data_dst / "projects").mkdir(parents=True, exist_ok=True)
+    (data_dst / "connection.json").write_text(
+        json.dumps(BLANK_CONNECTION, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    write_install_bat(DEST / "首次安装依赖.bat")
     write_readme(DEST / "发布说明.txt")
     if os.name == "nt":
         subprocess.run(["icacls", str(DEST), "/setintegritylevel", "Medium",

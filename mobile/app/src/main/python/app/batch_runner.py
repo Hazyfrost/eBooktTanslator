@@ -17,6 +17,10 @@ Design notes
 * ``execute_dynamic_batch`` classifies capacity vs transient errors, retries
   transient failures with bounded backoff, and on capacity failure shrinks the
   controller and re-queues the right half ahead of the pending queue.
+* ``ContentPolicyError`` is treated as immediate single-unit isolation: a
+  multi-unit batch that trips content policy is split with ZERO batch retries
+  so unaffected units still succeed and only the triggering unit goes through
+  single-unit fallback.
 """
 from __future__ import annotations
 
@@ -28,6 +32,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import batching, rules
+from .integrity import (
+    ContentPolicyError,
+    EmptyOutputError,
+    IntegrityViolationError,
+    LengthTruncatedError,
+    TransientAPIError,
+)
 from .manuscript import Manuscript, Unit, save_json
 from .schemas import TranslationSettings
 
@@ -306,7 +317,14 @@ _CAPACITY_MARKERS = (
 
 
 def is_capacity_exception(exc: BaseException) -> bool:
-    if type(exc).__name__ == "LLMCapacityError":
+    """Return True if ``exc`` signals a capacity/bisect condition.
+
+    ``LengthTruncatedError`` is a capacity signal (output truncated by
+    ``max_tokens``), NOT censorship: it must trigger batch split / bisection.
+    """
+    if isinstance(exc, LengthTruncatedError):
+        return True
+    if type(exc).__name__ in ("LLMCapacityError", "LengthTruncatedError"):
         return True
     msg = str(exc).lower()
     return any(m in msg for m in _CAPACITY_MARKERS)
@@ -320,6 +338,27 @@ def is_timeout_exception(exc: BaseException) -> bool:
 
 def _is_cancel_or_quota(exc: BaseException) -> bool:
     return type(exc).__name__ in ("LLMCancelled", "LLMQuotaError")
+
+
+def _is_policy_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` is a content-policy block."""
+    if isinstance(exc, ContentPolicyError):
+        return True
+    return type(exc).__name__ == "ContentPolicyError"
+
+
+def _is_integrity_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` is a translation integrity violation."""
+    if isinstance(exc, IntegrityViolationError):
+        return True
+    return type(exc).__name__ == "IntegrityViolationError"
+
+
+def _is_retryable_single_error(exc: BaseException) -> bool:
+    """Return True for errors that should be retried within ``max_transient_retries``."""
+    if isinstance(exc, (EmptyOutputError, TransientAPIError)):
+        return True
+    return type(exc).__name__ in ("EmptyOutputError", "TransientAPIError")
 
 
 def _expected_items(units: list[Any]) -> dict[str, Unit]:
@@ -397,6 +436,20 @@ def execute_dynamic_batch(
             except BaseException as exc:
                 if _is_cancel_or_quota(exc):
                     raise
+                # Content policy: ZERO retries in batch_runner. single_fetch_fn
+                # already handles bare-context retry + fallback_models.
+                if _is_policy_error(exc):
+                    errors.append(f"single_failed:ContentPolicyError:{exc}")
+                    return
+                # Integrity violation: ZERO retries in batch_runner.
+                if _is_integrity_error(exc):
+                    reason = getattr(exc, "reason", "") or ""
+                    errors.append(f"single_failed:IntegrityViolationError:{reason}")
+                    return
+                # EmptyOutputError / TransientAPIError: retry normally.
+                if _is_retryable_single_error(exc) and attempt < max_transient_retries:
+                    sleep_fn(min(4.0, 0.5 * (2 ** attempt)))
+                    continue
                 if not is_capacity_exception(exc) and attempt < max_transient_retries:
                     sleep_fn(min(4.0, 0.5 * (2 ** attempt)))
                     continue
@@ -438,18 +491,20 @@ def execute_dynamic_batch(
 
         max_tokens = batching.batch_output_max_tokens(sub_units, target_lang, model_max_tokens)
 
-        def _attempt(prompt: str) -> tuple[dict[str, str] | None, str, bool]:
-            """Return (mapping, reason, is_capacity)."""
+        def _attempt(prompt: str) -> tuple[dict[str, str] | None, str, bool, bool]:
+            """Return (mapping, reason, is_capacity, is_policy)."""
             try:
                 res = complete_fn(prompt, purpose="translate", max_tokens=max_tokens)
             except BaseException as exc:
                 if _is_cancel_or_quota(exc):
                     raise
+                if _is_policy_error(exc):
+                    return (None, f"policy:{type(exc).__name__}", False, True)
                 if is_capacity_exception(exc):
-                    return (None, f"capacity:{type(exc).__name__}", True)
+                    return (None, f"capacity:{type(exc).__name__}", True, False)
                 if is_timeout_exception(exc):
-                    return (None, f"timeout:{type(exc).__name__}", False)
-                return (None, f"llm_error:{type(exc).__name__}", False)
+                    return (None, f"timeout:{type(exc).__name__}", False, False)
+                return (None, f"llm_error:{type(exc).__name__}", False, False)
             raw = getattr(res, "raw", None)
             payload = getattr(res, "payload", None)
             finish_reason = getattr(res, "finish_reason", "") or ""
@@ -461,17 +516,23 @@ def execute_dynamic_batch(
                 raw, payload, expected, finish_reason=finish_reason,
             )
             if mapping is None:
-                return (None, reason, True)
-            return (mapping, "", False)
+                return (None, reason, True, False)
+            return (mapping, "", False, False)
 
         mapping: dict[str, str] | None = None
         reason = ""
         is_capacity = False
+        is_policy = False
         transient_attempts = 0
         consecutive_timeouts = 0
         while True:
-            mapping, reason, is_capacity = _attempt(user)
+            mapping, reason, is_capacity, is_policy = _attempt(user)
             if mapping is not None:
+                break
+            # Content policy: ZERO batch retries on same model. Immediately
+            # bisect/split so unaffected units succeed and only the triggering
+            # unit goes through single-unit fallback.
+            if is_policy:
                 break
             if is_capacity:
                 break
@@ -494,6 +555,23 @@ def execute_dynamic_batch(
                 _commit(unit, {"translation": mapping[str(idx)]})
             if controller is not None:
                 controller.record_success()
+            return
+
+        # Content policy failure: split immediately with ZERO batch retries.
+        if is_policy:
+            errors.append(f"batch_failed:{reason}:n={len(sub_units)}")
+            fallbacks += 1
+            if local_bisect:
+                mid = len(sub_units) // 2
+                _run(sub_units[:mid])
+                _run(sub_units[mid:])
+            else:
+                mid = len(sub_units) // 2
+                for ru in sub_units[mid:]:
+                    uid = getattr(ru, "unit_id", None)
+                    if uid is not None:
+                        requeued_ids.add(str(uid))
+                _run(sub_units[:mid])
             return
 
         # Non-capacity failure (429/5xx/network exhausted): NEVER shrink or bisect.

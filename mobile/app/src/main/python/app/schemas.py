@@ -62,6 +62,9 @@ class TranslationSettings(BaseModel):
     custom_instructions: str = ""
     model: str = ""
     vision_model: str = ""
+    # Ordered fallback models for a single unit that the primary model refuses
+    # or fails on. Empty list keeps the previous single-model behaviour.
+    fallback_models: list[str] = Field(default_factory=list)
     budget_usd: float | None = None
     max_units: int | None = None
     points_per_chapter: int = 5
@@ -118,6 +121,7 @@ class ConnectionPayload(BaseModel):
     clear_key: bool = False
     model: str = ""
     vision_model: str = ""
+    fallback_models: list[str] = Field(default_factory=list)
     timeout: float = 120
     mock: bool = False
     proxy: str = ""

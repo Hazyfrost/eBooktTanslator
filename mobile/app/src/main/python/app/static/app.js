@@ -1481,7 +1481,7 @@ function renderSpeed(d, live) {
     ["并发数（本轮 / 设定）", (d.concurrency || 1) + " / " + (d.concurrency_configured || d.concurrency || 1) +
       ((d.concurrency_drops || 0) ? "（自动降档 " + d.concurrency_drops + " 次）" : "")],
     ["短段打包", (d.packed_units || 0) + " 段共享请求，省下 " + (d.pack_saved_requests || 0) + " 次" +
-      ((d.pack_fallbacks || 0) ? "，安全回退 " + d.pack_fallbacks + " 组" : "")],
+      ((d.pack_fallbacks || 0) ? "，安全回退 " + d.pack_fallbacks + " 组" : "") + ((d.fallback_model_hits || 0) ? "，模型降级重译 " + d.fallback_model_hits + " 段" : "") + ((d.policy_blocked_count || 0) ? "，策略隔离 " + d.policy_blocked_count + " 段" : "")],
     ["上下文 / 落盘间隔", (d.context_mode || "steady") + " / 每 " + (d.checkpoint_units || 8) + " 段"],
     ["提示词与大纲缓存", "系统提示词复用 " + (d.system_prompt_cache_hits || 0) + " 次，大纲免读盘 " +
       (d.outline_loads_saved || 0) + " 次"],
@@ -6417,9 +6417,9 @@ $("previewChapter").onchange = jumpToPreviewChapter;
 
 function finishSplash() {
   const splash = $("splash");
+  document.documentElement.classList.remove("booting");
   if (!splash || splash.classList.contains("leaving")) return;
   splash.classList.add("leaving");
-  document.documentElement.classList.remove("booting");
   window.setTimeout(() => {
     if (splash.parentNode) splash.parentNode.removeChild(splash);
     loadTemplates(true);

@@ -22,8 +22,7 @@ from typing import Any, Callable
 from . import config, connections, llm, pdf_vision_ocr, store
 
 DEFAULT_PDF2EPUB_DIR = Path(
-    os.environ.get("ET_PDF2EPUB_DIR")
-    or (Path.home() / "pdf2epub")
+    os.environ.get("ET_PDF2EPUB_DIR") or (Path.home() / "pdf2epub")
 )
 JOBS_DIR = config.DATA_DIR / "pdf_ocr"
 _LOCK = threading.Lock()

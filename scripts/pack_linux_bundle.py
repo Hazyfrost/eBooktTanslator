@@ -22,6 +22,10 @@ EXCLUDE_DIRS = {
     "mobile-offline",
     "native_window",
     "release",
+    "docs",
+    "handoff",
+    ".github",
+    "_antigravity-bridge",
 }
 
 EXCLUDE_SUFFIXES = {".exe", ".apk", ".bat", ".cmd", ".ps1", ".pyc", ".zip", ".tar.gz", ".key", ".pem"}
@@ -36,8 +40,15 @@ def _should_skip(rel: Path) -> bool:
         return True
     if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
         return True
-    if name == "launcher.py" or name.startswith("run_native") or name == "build_exe.py":
+    if name in ("AGENTS.md", "HANDOFF.md", "launcher.py", "build_exe.py"):
         return True
+    if name.startswith("run_native"):
+        return True
+    if name.endswith((".bak", ".tmp", ".log")):
+        return True
+    # scripts/: ship only the end-user installer, never dev tooling.
+    if "scripts" in rel.parts:
+        return name != "install_linux.sh"
     return False
 
 

@@ -21,6 +21,15 @@ try:
 except ImportError:  # packaged mobile builds must still boot if the dict is absent
     CORE_TERMS = {}
 from .llm import (Adapter, LLMCancelled, LLMError, LLMQuotaError, cost_of, get_adapter)
+from .integrity import (
+    ContentPolicyError,
+    LengthTruncatedError,
+    TransientAPIError,
+    EmptyOutputError,
+    IntegrityViolationError,
+    strip_thinking,
+    validate_translation_integrity,
+)
 from .manuscript import Manuscript
 from .schemas import DEFAULT_CONCURRENCY, FeedbackRequest, TranslationSettings
 
@@ -29,10 +38,13 @@ Cancel = Callable[[], bool]
 Notice = Callable[[dict[str, Any]], None]
 
 PLACEHOLDER_RE = re.compile(r"⟦(\d+)⟧")
+# Ordinal / superscript fragments ("1<sup>er</sup>", "2nd", "3º") are locked slots
+# that must never be re-inserted into a natural target-language rendering.
+_ORDINAL_LOCKED_RE = re.compile(r"^(?:er|ère|re|e|es|st|nd|rd|th|º|ª)$", re.IGNORECASE)
 _LOG = logging.getLogger(__name__)
 
 
-def _recover_markers(unit: Any, text: str) -> tuple[str, bool]:
+def _recover_markers_strict(unit: Any, text: str) -> tuple[str, bool]:
     """Salvage a valid translation when the model omits or drops optional slot markers.
 
     Handles:
@@ -156,7 +168,41 @@ def _recover_markers(unit: Any, text: str) -> tuple[str, bool]:
         for s in unit.slots)
     if rules.validate_markers(unit, rebuilt):
         return rebuilt, True
+
+
+def _downgrade_markers(unit: Any, text: str) -> tuple[str, bool]:
+    """Last-resort degradation: keep a complete natural translation even when
+    the model dropped every ⟦n⟧ marker (e.g. French "1<sup>er</sup> avril 1809"
+    or italic "a posteriori"). Prose goes into the first unlocked slot, ordinal /
+    superscript locked residue is dropped, and important locked slots such as a
+    footnote "[12]" or a URL are kept verbatim."""
+    if rules.validate_markers(unit, text):
+        return text, False
+    unlocked = [s for s in unit.slots if not s.locked]
+    # Keep the prose in the first unlocked slot, drop ordinal/superscript locked
+    # residue (never inject a stray "er" into "1809年4月1日"), and keep genuinely
+    # important locked slots such as footnote "[12]" or URLs verbatim.
+    cleaned = PLACEHOLDER_RE.sub("", text or "").strip()
+    if cleaned and unlocked:
+        rebuilt = "".join(
+            f"⟦{s.index}⟧" + (
+                cleaned if s.index == unlocked[0].index else
+                ("" if (not s.original.strip()
+                        or _ORDINAL_LOCKED_RE.fullmatch(s.original.strip()))
+                 else s.original) if s.locked else "")
+            for s in unit.slots)
+        if rules.validate_markers(unit, rebuilt):
+            return rebuilt, True
     return text, False
+
+
+def _recover_markers(unit: Any, text: str) -> tuple[str, bool]:
+    """Strict marker recovery first, then a safe degradation fallback."""
+    out, recovered = _recover_markers_strict(unit, text)
+    if recovered or rules.validate_markers(unit, out):
+        return out, recovered
+    return _downgrade_markers(unit, text)
+
 # Never hold unflushed translations longer than this many seconds, even when
 # the unit-count checkpoint has not been reached yet.
 CHECKPOINT_SEC = 15.0
@@ -166,7 +212,27 @@ CHECKPOINT_SEC = 15.0
 # scan; names/terms beyond it are still handled by the glossary and per-unit
 # prompts, they just don't get a pre-computed hint.
 PREP_SCAN_LIMIT = 2500
-MAX_CONSECUTIVE_FAILURES = 3
+# A single unit that trips a format/policy guard is NOT an outage: it must never
+# count towards the consecutive-request-failure circuit breaker.
+_NON_OUTAGE_ERROR_MARKERS = (
+    "markers were not preserved",
+    "did not preserve markers",
+    "contentpolicyerror",
+    "integrityviolationerror",
+    "策略隔离",
+    "内容审查",
+    "soft refusal",
+    "content policy",
+)
+
+
+def _is_non_outage_unit_error(err_msg: str) -> bool:
+    """True when the failure is a per-unit format/policy issue, not an outage."""
+    low = str(err_msg or "").lower()
+    return any(m in low for m in _NON_OUTAGE_ERROR_MARKERS)
+
+
+MAX_CONSECUTIVE_FAILURES = 5
 
 
 def human_seconds(seconds: float | None) -> str:
@@ -287,6 +353,91 @@ class Pipeline:
         }
         self._session_term_counts: dict[str, dict[str, int]] = {}
         self._session_soft_terms: dict[str, tuple[str, str]] = {}
+        # Anti-censorship bookkeeping (Contract v1).
+        self._policy_blocked: list[dict[str, Any]] = []
+        self._fallback_model_hits: int = 0
+        self._fallback_adapters: dict[str, Any] = {}
+
+    def _fallback_models(self) -> list[str]:
+        """Ordered, deduplicated fallback model names (excluding the active one)."""
+        active = str(getattr(self.adapter, "model", "") or "").strip()
+        seen: set[str] = set()
+        out: list[str] = []
+        candidates: list[str] = []
+        try:
+            candidates.extend(list(getattr(self.settings, "fallback_models", []) or []))
+        except Exception:
+            pass
+        try:
+            candidates.extend(list(connections.fallback_models() or []))
+        except Exception:
+            pass
+        for raw in candidates:
+            name = str(raw or "").strip()
+            if not name or name == active or name in seen:
+                continue
+            seen.add(name)
+            out.append(name)
+        return out
+
+    def _get_fallback_adapter(self, model_name: str) -> Any:
+        """Return (and cache) an adapter bound to ``model_name``."""
+        cached = self._fallback_adapters.get(model_name)
+        if cached is not None:
+            return cached
+        adapter: Any = None
+        clone = getattr(self.adapter, "clone_with_model", None)
+        if callable(clone):
+            try:
+                adapter = clone(model_name)
+            except Exception:
+                adapter = None
+        if adapter is None:
+            adapter = get_adapter(
+                model=model_name,
+                source_language=self.settings.source_language)
+        self._fallback_adapters[model_name] = adapter
+        return adapter
+
+    def _record_policy_blocked(self, unit_id: str, exc: Exception,
+                               tried_fallbacks: list[str]) -> None:
+        """Record an isolated policy/integrity block for reporting."""
+        entry = {
+            "unit_id": str(unit_id),
+            "model": str(getattr(exc, "model", "") or getattr(self.adapter, "model", "") or ""),
+            "http_status": int(getattr(exc, "http_status", 0) or 0),
+            "finish_reason": str(getattr(exc, "finish_reason", "") or ""),
+            "native_finish_reason": str(getattr(exc, "native_finish_reason", "") or ""),
+            "reason": str(getattr(exc, "reason", "") or type(exc).__name__),
+            "tried_fallbacks": list(tried_fallbacks),
+            "ts": datetime.now().isoformat(timespec="seconds"),
+        }
+        self._policy_blocked.append(entry)
+        try:
+            path = store.project_dir(self.book_id) / "policy_blocked.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    @property
+    def book_id(self) -> str:
+        return str(getattr(self.ms, "book_id", "") or "")
+
+    def _validate_payload_text(self, unit: Any, payload: dict[str, Any]) -> dict[str, Any]:
+        """Strip thinking tags and validate integrity BEFORE caching/committing."""
+        translation = payload.get("translation")
+        if not isinstance(translation, str):
+            return payload
+        cleaned, _warnings = validate_translation_integrity(
+            unit.source_plain(),
+            translation,
+            source_lang=self.settings.source_language,
+            target_lang=self.settings.target_language,
+        )
+        payload["translation"] = cleaned
+        return payload
 
     @staticmethod
     def _clamp_concurrency(value: Any) -> int:
@@ -466,12 +617,16 @@ class Pipeline:
             raise
 
     def _translate_fetch(self, unit: Any, extra_instruction: str = "",
-                         allow_samples: bool = True) -> dict[str, Any]:
+                         allow_samples: bool = True,
+                         bare_context: bool = False) -> dict[str, Any]:
         """Network phase only: safe to run concurrently.
 
         Nothing here mutates shared book state. Name dedupe, usage accounting,
         status and speed records all happen in ``_commit_unit``, which the
         caller always invokes in source order.
+
+        ``bare_context=True`` strips previous context, outline/chapter cards
+        and recall references from the user message (anti history-poisoning).
         """
         t0 = time.monotonic()
         # Explicit user choice: captions stay untouched, but still count as
@@ -480,11 +635,14 @@ class Pipeline:
             return {"caption": True, "text": unit.source_marked(), "t0": t0,
                     "results": [], "result": None, "recall_hit": False,
                     "samples_shown": False}
-        bundle = context.context_bundle(
-            self.ms, unit, self.items, self.settings,
-            mode=self._context_mode_override or None,
-            outline_data=self._outline())
-        if self._session_soft_terms:
+        if bare_context:
+            bundle: dict[str, Any] = {}
+        else:
+            bundle = context.context_bundle(
+                self.ms, unit, self.items, self.settings,
+                mode=self._context_mode_override or None,
+                outline_data=self._outline())
+        if not bare_context and self._session_soft_terms:
             src_low = unit.source_plain().lower()
             soft_hits = [
                 f"{raw_src} → {tgt}（前文已采用译法）"
@@ -495,23 +653,25 @@ class Pipeline:
                 existing_hints = str(bundle.get("term_hints") or "").strip()
                 joined_soft = "\n".join(soft_hits)
                 bundle["term_hints"] = (existing_hints + "\n" + joined_soft).strip() if existing_hints else joined_soft
-        reference_pair = self.parallel_pairs.get(unit.unit_id)
-        if reference_pair:
-            # A human-confirmed pair from an existing Chinese translation of
-            # this same book: the strongest possible wording evidence, and it
-            # only ever appears for its own unit.
-            bundle["parallel_reference"] = parallel.prompt_pair(reference_pair)
-        foreign_policy = getattr(self.settings, "foreign_language_policy", "keep_annotate")
-        foreign_term_hint = foreign.term_hint(unit.source_plain(), foreign_policy)
-        if foreign_term_hint:
-            bundle["foreign_terms"] = foreign_term_hint
-        if foreign_policy == "keep_annotate":
-            foreign_hint = foreign.prompt_hint(
-                unit.source_plain(), self.ms.source_language, policy=foreign_policy)
-            if foreign_hint:
-                bundle["foreign_languages"] = foreign_hint
+        if not bare_context:
+            reference_pair = self.parallel_pairs.get(unit.unit_id)
+            if reference_pair:
+                # A human-confirmed pair from an existing Chinese translation of
+                # this same book: the strongest possible wording evidence, and it
+                # only ever appears for its own unit.
+                bundle["parallel_reference"] = parallel.prompt_pair(reference_pair)
+            foreign_policy = getattr(self.settings, "foreign_language_policy", "keep_annotate")
+            foreign_term_hint = foreign.term_hint(unit.source_plain(), foreign_policy)
+            if foreign_term_hint:
+                bundle["foreign_terms"] = foreign_term_hint
+            if foreign_policy == "keep_annotate":
+                foreign_hint = foreign.prompt_hint(
+                    unit.source_plain(), self.ms.source_language, policy=foreign_policy)
+                if foreign_hint:
+                    bundle["foreign_languages"] = foreign_hint
         system = self._system_text()
-        show_samples = (allow_samples and bool(self.style_ctx.get("samples"))
+        show_samples = (not bare_context and allow_samples
+                        and bool(self.style_ctx.get("samples"))
                         and (self._style_sample_budget > 0 or bool(bundle.get("key_unit"))))
         user = rules.user_prompt(unit, bundle, self.settings, self.ms.title,
                                  self.ms.annotated_names,
@@ -523,8 +683,67 @@ class Pipeline:
         text = ""
         result = None
         results: list[Any] = []
+        actual_model = ""
         for _attempt in range(2):
-            result = self._complete(system, user, "revise" if extra_instruction else "translate")
+            try:
+                result = self._complete(system, user, "revise" if extra_instruction else "translate")
+            except LengthTruncatedError:
+                # Capacity, not censorship: retry once with boosted max_tokens.
+                boosted = min(max((2048) * 2, 4096), 16384)
+                result = self._complete(
+                    system, user,
+                    "revise" if extra_instruction else "translate",
+                    max_tokens=boosted)
+            except (ContentPolicyError, IntegrityViolationError) as exc:
+                is_soft = (isinstance(exc, IntegrityViolationError)
+                           and getattr(exc, "reason", "") == "soft_refusal")
+                if not (isinstance(exc, ContentPolicyError) or is_soft):
+                    raise
+                # Step 1: retry once with bare_context on the current model.
+                if not bare_context:
+                    try:
+                        return self._translate_fetch(
+                            unit, extra_instruction, allow_samples,
+                            bare_context=True)
+                    except (ContentPolicyError, IntegrityViolationError) as exc2:
+                        exc = exc2
+                # Step 2: single-unit fallback models.
+                tried: list[str] = []
+                last_exc: Exception = exc
+                for fb_model in self._fallback_models():
+                    tried.append(fb_model)
+                    try:
+                        fb_adapter = self._get_fallback_adapter(fb_model)
+                        fb_result = fb_adapter.complete(
+                            system, user,
+                            "revise" if extra_instruction else "translate")
+                        fb_text = str(fb_result.payload.get("text", ""))
+                        if not rules.validate_markers(unit, fb_text):
+                            fb_text, _rec = _recover_markers(unit, fb_text)
+                        if not rules.validate_markers(unit, fb_text):
+                            last_exc = LLMError(
+                                f"unit {unit.unit_id}: fallback {fb_model} "
+                                "did not preserve markers")
+                            continue
+                        self._fallback_model_hits += 1
+                        return {
+                            "caption": False,
+                            "text": fb_text,
+                            "result": fb_result,
+                            "results": [fb_result],
+                            "t0": t0,
+                            "recall_hit": False,
+                            "samples_shown": False,
+                            "actual_model": fb_model,
+                        }
+                    except (ContentPolicyError, IntegrityViolationError) as fb_exc:
+                        last_exc = fb_exc
+                        continue
+                    except Exception as fb_exc:
+                        last_exc = fb_exc
+                        continue
+                self._record_policy_blocked(unit.unit_id, last_exc, tried)
+                raise last_exc
             results.append(result)
             text = str(result.payload.get("text", ""))
             if rules.validate_markers(unit, text):
@@ -575,9 +794,13 @@ class Pipeline:
                 if rules.validate_markers(unit, t2):
                     text, result = t2, r2
 
-        return {"caption": False, "text": text, "result": result, "results": results,
-                "t0": t0, "recall_hit": bool(bundle.get("recall_hit")),
-                "samples_shown": show_samples}
+        out: dict[str, Any] = {"caption": False, "text": text, "result": result,
+                               "results": results, "t0": t0,
+                               "recall_hit": bool(bundle.get("recall_hit")),
+                               "samples_shown": show_samples}
+        if actual_model:
+            out["actual_model"] = actual_model
+        return out
 
     def _commit_unit(self, unit: Any, payload: dict[str, Any]) -> str:
         """Ordered, single-threaded state commit."""
@@ -617,6 +840,14 @@ class Pipeline:
             text, str(getattr(self.settings, "chinese_variant", "none")))
         if not rules.validate_markers(unit, text):
             raise LLMError(f"unit {unit.unit_id}: annotation cleanup broke markers")
+        # Strip thinking tags and validate integrity BEFORE persisting.
+        text = strip_thinking(text)
+        text, _warnings = validate_translation_integrity(
+            unit.source_plain(),
+            text,
+            source_lang=self.settings.source_language,
+            target_lang=self.settings.target_language,
+        )
         for r in results:
             self._account(r)
         self.ms.annotated_names = sorted(set(self.ms.annotated_names) | seen_names)
@@ -704,6 +935,7 @@ class Pipeline:
         *,
         controller: batch_runner.DynamicBatchController | None = None,
         local_bisect: bool = False,
+        on_unit_committed: Callable[[Any], None] | None = None,
     ) -> dict[str, Any]:
         """Execute a JSON 1-to-1 batch with dynamic scaling and bisection recovery."""
         t0 = time.monotonic()
@@ -724,7 +956,7 @@ class Pipeline:
             return res
 
         def single_fetch_fn(unit: Any) -> dict[str, Any]:
-            return self._translate_fetch(unit, "", False)
+            return self._translate_fetch(unit, "", False, bare_context=False)
 
         def on_commit_unit(unit: Any, raw_payload: dict[str, Any]) -> None:
             if "text" in raw_payload:
@@ -737,6 +969,16 @@ class Pipeline:
                         with self._commit_lock:
                             self.ms.usage["marker_recoveries"] = int(
                                 self.ms.usage.get("marker_recoveries", 0)) + 1
+                # Validate integrity BEFORE committing/caching.
+                try:
+                    self._validate_payload_text(unit, {"translation": text})
+                    text = strip_thinking(text)
+                    text, _w = validate_translation_integrity(
+                        unit.source_plain(), text,
+                        source_lang=self.settings.source_language,
+                        target_lang=self.settings.target_language)
+                except IntegrityViolationError:
+                    raise
                 commit_payload = {
                     "caption": False,
                     "text": text,
@@ -754,6 +996,8 @@ class Pipeline:
                 self._commit_unit(unit, commit_payload)
                 self._put_unit_cache(unit)
                 self._save(unit=unit)
+                if on_unit_committed:
+                    on_unit_committed(unit)
 
         res = batch_runner.execute_dynamic_batch(
             units,
@@ -801,12 +1045,14 @@ class Pipeline:
     def _fetch_group(self, group: dict[str, Any],
                      allow_samples: bool = True,
                      controller: batch_runner.DynamicBatchController | None = None,
-                     local_bisect: bool = False) -> dict[str, Any]:
+                     local_bisect: bool = False,
+                     on_unit_committed: Callable[[Any], None] | None = None) -> dict[str, Any]:
         """Network phase for one work item; safe to run in a worker thread."""
         units = group["units"]
         if group["kind"] == "batch" and len(units) >= 2:
             return self._translate_batch(
                 units, controller=controller, local_bisect=local_bisect,
+                on_unit_committed=on_unit_committed,
             )
         unit = units[0]
         return {"payloads": [(unit, self._translate_fetch(unit, "", allow_samples))],
@@ -1170,12 +1416,16 @@ class Pipeline:
         self._flush()
         report = qa.run_checks(self.ms, self.items)
         report["speed_diagnostics"] = self._speed_report(started)
+        report["policy_blocked_count"] = len(self._policy_blocked)
+        report["fallback_model_hits"] = self._fallback_model_hits
         store.save_json(store.p_report(self.ms.book_id), report)
         return {"samples": out, "notice": self.notices[-1] if self.notices else None,
                 "doc_id": doc_id, "total_pending": len(pending),
                 "selected": len(targets),
                 "scope": "chapter" if doc_id else "book",
-                "speed": report["speed_diagnostics"]}
+                "speed": report["speed_diagnostics"],
+                "policy_blocked_count": len(self._policy_blocked),
+                "fallback_model_hits": self._fallback_model_hits}
 
     @staticmethod
     def _token_warning(task: dict[str, Any]) -> dict[str, Any] | None:
@@ -1184,17 +1434,24 @@ class Pipeline:
         done = int(task.get("done", 0) or 0)
         if done <= 0 or total <= 0:
             return None
+        # Minimum sample size: with concurrency > 1 the first few requests are
+        # still in flight, so 1-4 finished units would report a bogus
+        # "tens of thousands of tokens per unit".
+        if done < 5 and total < 2_500_000:
+            return None
         per_unit = total / done
         if total < 2_500_000 and per_unit < 12_000:
             return None
+        cached = int(usage.get("cached_tokens", 0) or 0)
         return {
             "level": "high",
             "tokens_total": total,
             "tokens_per_unit": round(per_unit, 1),
-            "cached_tokens": int(usage.get("cached_tokens", 0) or 0),
+            "cached_tokens": cached,
             "message": (
-                f"本次 Token 消耗偏高：{total:,} tokens（每段约 {per_unit:,.0f}）。"
-                "建议把上下文切到「快速翻译」、并发降到 2，并检查网络是否反复重试。"
+                f"本次 Token 消耗偏高：{total:,} tokens（每段约 {per_unit:,.0f}）"
+                + (f"（含缓存命中 {cached:,}）" if cached > 0 else "")
+                + "。建议把上下文切到「快速翻译」、并发降到 2，并检查网络是否反复重试。"
             ),
         }
 
@@ -1372,6 +1629,28 @@ class Pipeline:
         CANCELLED = ("cancelled", "已暂停；已完成译文已保存，点「继续未完成的单元」可接着翻译")
         BUDGET = ("budget_stopped", "已达到预算或单元数上限，可稍后继续")
 
+        # Live progress: units committed inside a concurrent batch must bump
+        # task["done"] immediately (not only when the group is drained), and
+        # must never be counted twice by commit_group/finish_one.
+        counted_ids: set[str] = set()
+        last_live_tick = [0.0]
+
+        def on_unit_committed(unit: Any) -> None:
+            nonlocal failure_streak
+            uid = str(getattr(unit, "unit_id", ""))
+            with self._commit_lock:
+                if uid in counted_ids:
+                    return
+                counted_ids.add(uid)
+                task["done"] = int(task.get("done", 0) or 0) + 1
+                failure_streak = 0
+                now = time.monotonic()
+                if now - last_live_tick[0] >= 0.8 or last_live_tick[0] == 0.0:
+                    last_live_tick[0] = now
+                    tick({"stage": "翻译正文", "model_role": "model",
+                          "current_unit": uid,
+                          "message": f"已完成第 {task['done']}/{len(targets)} 段"})
+
         def finish_one(unit: Any, payload: dict[str, Any],
                        index: int) -> tuple[str, str] | None:
             """Commit in source order; return a terminal state on fatal errors."""
@@ -1379,7 +1658,10 @@ class Pipeline:
                 with self._commit_lock:
                     self._commit_unit(unit, payload)
                     self._put_unit_cache(unit)
-                task["done"] += 1
+                uid = str(getattr(unit, "unit_id", ""))
+                if uid not in counted_ids:
+                    counted_ids.add(uid)
+                    task["done"] += 1
                 task["notice"] = None  # transient hint clears once a unit succeeds
             except LLMCancelled:
                 return CANCELLED
@@ -1411,13 +1693,21 @@ class Pipeline:
 
         def group_failed(group: dict[str, Any], exc: Exception) -> None:
             nonlocal failure_streak, last_failure
-            failure_streak += 1
-            last_failure = str(exc)
+            # A per-unit format/policy rejection is not an outage: record it and
+            # keep going without touching the circuit breaker.
+            non_outage = (isinstance(exc, (ContentPolicyError, IntegrityViolationError))
+                          or _is_non_outage_unit_error(str(exc)))
+            if not non_outage:
+                failure_streak += 1
+                last_failure = str(exc)
             for unit in group["units"]:
                 task["failures"] = (task.get("failures", [])
                                     + [{"unit_id": unit.unit_id, "error": str(exc)}])
             self._save()
-            tick({"message": f"{len(group['units'])} 段请求失败（连续 {failure_streak} 次），继续后续单元"})
+            if non_outage:
+                tick({"message": f"{len(group['units'])} 段因格式/策略校验未通过而跳过，继续后续单元"})
+            else:
+                tick({"message": f"{len(group['units'])} 段请求失败（连续 {failure_streak} 次），继续后续单元"})
 
         def too_many_failures() -> tuple[str, str] | None:
             if failure_streak < MAX_CONSECUTIVE_FAILURES:
@@ -1429,7 +1719,7 @@ class Pipeline:
         def commit_group(res: dict[str, Any],
                          base: int) -> tuple[tuple[str, str] | None, int]:
             """Account shared requests once, then commit units in source order."""
-            nonlocal failure_streak
+            nonlocal failure_streak, last_failure
             committed_ids = set(res.get("committed_ids") or ())
             for r in res.get("shared_results") or []:
                 self._account(r)
@@ -1442,7 +1732,10 @@ class Pipeline:
                     stop = BUDGET
                     break
                 if str(getattr(unit, "unit_id", "")) in committed_ids:
-                    task["done"] += 1
+                    uid = str(getattr(unit, "unit_id", ""))
+                    if uid not in counted_ids:
+                        counted_ids.add(uid)
+                        task["done"] += 1
                     task["notice"] = None
                     tick({"stage": "翻译正文", "model_role": "model",
                           "current_unit": unit.unit_id,
@@ -1455,12 +1748,22 @@ class Pipeline:
                 failure_streak = 0
             failed_units = list(res.get("failed_units") or [])
             for fu, err_msg in failed_units:
-                failure_streak += 1
                 task["failures"] = (task.get("failures", [])
                                     + [{"unit_id": fu.unit_id, "error": str(err_msg)}])
             if failed_units:
                 with self._commit_lock:
                     self._save()
+            # Any successful unit in this group proves the endpoint is healthy.
+            if committed_ids or res.get("payloads"):
+                failure_streak = 0
+            elif failed_units:
+                # Count ONE failure per group (not per failed unit) and only for
+                # genuine request/network errors.
+                real = [str(e) for _u, e in failed_units
+                        if not _is_non_outage_unit_error(str(e))]
+                if real:
+                    failure_streak += 1
+                    last_failure = real[0]
             return stop, base + len(res["payloads"]) + len(failed_units)
 
         dyn_max_segs = (batching.HARD_MAX_SEGS
@@ -1496,6 +1799,7 @@ class Pipeline:
                         res = self._fetch_group(
                             group, allow_samples=True,
                             controller=controller, local_bisect=False,
+                            on_unit_committed=on_unit_committed,
                         )
                     except (LLMCancelled, LLMQuotaError) as exc:
                         terminal = fatal(exc)
@@ -1537,6 +1841,7 @@ class Pipeline:
                             continue
                         in_flight.append((g, pool.submit(
                             self._fetch_group, g, False, controller, True,
+                            on_unit_committed,
                         )))
                     if in_flight:
                         tick({"stage": "翻译正文", "model_role": "model",
@@ -1575,6 +1880,7 @@ class Pipeline:
                                 continue
                             in_flight.append((g, pool.submit(
                                 self._fetch_group, g, False, controller, True,
+                                on_unit_committed,
                             )))
                         if committed_since_adapt >= 24 or not in_flight:
                             committed_since_adapt = 0
@@ -1609,10 +1915,14 @@ class Pipeline:
             task["message"] = "整书翻译完成" if not task.get("failures") else "完成，但有部分单元失败（见报告）"
         task["finished_at"] = datetime.now().isoformat(timespec="seconds")
         task["usage"] = self._usage_stats(task, started, baseline)
+        task["policy_blocked_count"] = len(self._policy_blocked)
+        task["fallback_model_hits"] = self._fallback_model_hits
         self._save(force=True)
         facts.programmatic(self.ms, self.ms.book_id,
                            int(outline.load(self.ms.book_id).get("version", 0)))
         report = qa.run_checks(self.ms, self.items)
+        report["policy_blocked_count"] = len(self._policy_blocked)
+        report["fallback_model_hits"] = self._fallback_model_hits
         diagnostics = self._speed_report(started)
         report["speed_diagnostics"] = diagnostics
         if self._preprocess_stats:

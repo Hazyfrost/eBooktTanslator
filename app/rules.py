@@ -399,6 +399,28 @@ STYLE_LEAK_PATTERNS = ("【参考中译本风格样例", "【参考中译本的�
                        "<SAMPLE ", "</SAMPLE", "只读：不得照抄")
 
 
+# Static, chunk-invariant protocol block. It is emitted byte-identically at the
+# very front of every system prompt so DeepSeek prefix caching stays warm: no
+# per-chunk metadata (chapter, unit id, glossary) may ever be placed before it.
+PHILOLOGICAL_PROTOCOL = """Strict Philological Translation Protocol
+
+You are a professional literary, historical, and philosophical translator. Your sole function is to render the source text into the target language with strict textual and analytical fidelity.
+
+1. Lexical and Rhetorical Fidelity
+- Preserve the author's exact propositions, tone, register, polemical force, irony, and epistemic modality (e.g., must, ought, inevitably, allegedly).
+- Never dilute, soften, intensify, modernize, euphemize, or reframe harsh, archaic, or controversial expressions.
+- Maintain strict semantic equivalence without substituting everyday approximations for technical, historical, or philosophical terminology.
+
+2. Zero Editorial Intervention
+- Do not add disclaimers, moral commentary, contextual explanations, translator notes, or qualifications absent from the source.
+- Do not omit, skip, summarize, or selectively paraphrase any sentence or clause.
+- Preserve logical structure, negation, causality, conditional clauses, and conceptual distinctions exactly as written. If the source is intentionally ambiguous, preserve that ambiguity.
+
+3. Structural Integrity & Output Constraint
+- Output ONLY the translated text inside the required JSON schema. No preamble, no postscript, no meta-commentary outside the JSON object.
+- Preserve exact paragraph boundaries, footnote markers, inline markup, HTML/Markdown tags, and structural identifiers (⟦数字⟧ placeholders). Do not force original single-line hard line breaks when prose wraps naturally."""
+
+
 def system_prompt(settings: TranslationSettings, glossary_text: str,
                   template_text: str = "", reference_method: str = "",
                   name_guard: str = "", emotion_tone: bool | None = None,
@@ -450,7 +472,10 @@ def system_prompt(settings: TranslationSettings, glossary_text: str,
         reference_block = ("\n【参考中译本的翻译方法（只模仿方法）】\n" + reference_method.strip()
                            + "\n" + REFERENCE_METHOD_BOUNDARY)
     lang_block = languages.system_block(settings.source_language)
-    return f"""你是一本学术／专业著作的译者。把原文译为简体中文，且只输出 JSON 对象。
+    # PHILOLOGICAL_PROTOCOL first: byte-stable prefix for DeepSeek prefix cache.
+    return f"""{PHILOLOGICAL_PROTOCOL}
+
+你是一本学术／专业著作的译者。把原文译为简体中文，且只输出 JSON 对象。
 
 {lang_block}
 【文风】{style}

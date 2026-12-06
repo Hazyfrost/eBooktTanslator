@@ -32,6 +32,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -81,6 +82,8 @@ public class MainActivity extends Activity {
     private int insetTop = 0;
     private int insetBottom = 0;
     private String serverUrl = "";
+    private int webLoadRetries = 0;
+    private volatile boolean engineStarting = false;
     private File pendingImportFile;
     private File pendingPdfOcrFile;
     private AlertDialog incomingChoiceDialog;
@@ -107,6 +110,12 @@ public class MainActivity extends Activity {
         controller.setAppearanceLightNavigationBars(true);
         showLoading();
         handleIncomingIntent(getIntent());
+        startEngineAndLoad();
+    }
+
+    private void startEngineAndLoad() {
+        if (engineStarting) return;
+        engineStarting = true;
         try {
             startService(new Intent(this, EngineService.class));
         } catch (Exception e) {
@@ -115,7 +124,7 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    String url = waitForEngineServer("127.0.0.1", 18765, 25000);
+                    String url = waitForEngineServer("127.0.0.1", 18765, 45000);
                     runOnUiThread(new Runnable() {
                         @Override public void run() { showWeb(url); }
                     });
@@ -124,6 +133,8 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override public void run() { showError(e); }
                     });
+                } finally {
+                    engineStarting = false;
                 }
             }
         }, "offline-start").start();
@@ -131,15 +142,49 @@ public class MainActivity extends Activity {
 
     private String waitForEngineServer(String host, int port, long timeoutMs) throws Exception {
         long deadline = System.currentTimeMillis() + timeoutMs;
+        long lastRestart = System.currentTimeMillis();
         while (System.currentTimeMillis() < deadline) {
+            File errFile = EngineService.bootErrorFile(this);
+            if (errFile != null && errFile.exists() && errFile.length() > 0) {
+                String bootErr = readBootError(errFile);
+                if (bootErr != null && !bootErr.trim().isEmpty()) {
+                    throw new RuntimeException("本地引擎启动失败：\n" + bootErr);
+                }
+            }
             try (java.net.Socket s = new java.net.Socket()) {
                 s.connect(new java.net.InetSocketAddress(host, port), 400);
                 return "http://" + host + ":" + port + "/";
             } catch (Exception ignored) {
+                if (System.currentTimeMillis() - lastRestart >= 5000) {
+                    lastRestart = System.currentTimeMillis();
+                    try {
+                        startService(new Intent(this, EngineService.class));
+                    } catch (Exception e) {
+                        Log.w(TAG, "cannot restart EngineService", e);
+                    }
+                }
                 Thread.sleep(150);
             }
         }
-        throw new RuntimeException("本地翻译引擎启动超时（:engine）");
+        File errFile = EngineService.bootErrorFile(this);
+        if (errFile != null && errFile.exists() && errFile.length() > 0) {
+            String bootErr = readBootError(errFile);
+            if (bootErr != null && !bootErr.trim().isEmpty()) {
+                throw new RuntimeException("本地引擎启动失败：\n" + bootErr);
+            }
+        }
+        throw new RuntimeException("本地服务器启动超时：engine。");
+    }
+
+    private String readBootError(File errFile) {
+        try (java.io.FileInputStream in = new java.io.FileInputStream(errFile)) {
+            byte[] buf = new byte[2000];
+            int n = in.read(buf);
+            if (n <= 0) return "";
+            return new String(buf, 0, n, "UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     @Override
@@ -425,10 +470,16 @@ public class MainActivity extends Activity {
         if (splashIcon != null) splashIcon.setVisibility(View.GONE);
         if (loading != null) {
             loading.setVisibility(View.VISIBLE);
-            loading.setText("本地引擎启动失败：\n\n" + msg);
+            loading.setText("本地服务器启动失败：\n\n" + msg + "\n\n（点击屏幕重试启动）");
             loading.setTextSize(14);
             loading.setBackgroundColor(Color.rgb(247, 247, 245));
             loading.bringToFront();
+            loading.setClickable(true);
+            loading.setOnClickListener(v -> {
+                loading.setVisibility(View.GONE);
+                if (splashIcon != null) splashIcon.setVisibility(View.VISIBLE);
+                startEngineAndLoad();
+            });
         }
     }
 
@@ -446,7 +497,8 @@ public class MainActivity extends Activity {
         // The WebView has its own splash. Hide that duplicate before the native
         // splash leaves, so the same image appears only once for the whole launch.
         webView.evaluateJavascript(
-                "(function(){var s=document.getElementById('splash');" +
+                "(function(){document.documentElement.classList.remove('booting');" +
+                "var s=document.getElementById('splash');" +
                 "if(s){s.style.display='none';s.classList.add('leaving');}})();", null);
         float density = getResources().getDisplayMetrics().density;
         splashRoot.postDelayed(() -> {
@@ -485,6 +537,7 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView view, String url) {
+                webLoadRetries = 0;
                 if (url != null && (url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:"))) {
                     pageReady = true;
                     applyInsetsToPage();
@@ -492,6 +545,17 @@ public class MainActivity extends Activity {
                     presentIncomingChoiceModal();
                     importPendingFile();
                     openPendingPdfOcrFile();
+                }
+            }
+            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request == null || !request.isForMainFrame()) return;
+                if (webLoadRetries < 3) {
+                    webLoadRetries++;
+                    Log.w(TAG, "main frame load error, retry " + webLoadRetries, null);
+                    view.postDelayed(() -> view.loadUrl(serverUrl), 1500);
+                } else {
+                    finishNativeSplash();
+                    showError(new RuntimeException("页面加载失败：" + error.getDescription()));
                 }
             }
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -904,6 +968,27 @@ public class MainActivity extends Activity {
                         "(function(){try{if(typeof pollTask==='function'&&S&&S.taskRunning)pollTask();"
                                 + "if(typeof updateAndroidBatteryHint==='function')updateAndroidBatteryHint();}catch(e){}})()",
                         null);
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        boolean alive = false;
+                        try (java.net.Socket s = new java.net.Socket()) {
+                            s.connect(new java.net.InetSocketAddress("127.0.0.1", 18765), 800);
+                            alive = true;
+                        } catch (Exception ignored) {
+                            alive = false;
+                        }
+                        if (alive) return;
+                        try {
+                            startService(new Intent(MainActivity.this, EngineService.class));
+                            waitForEngineServer("127.0.0.1", 18765, 30000);
+                            runOnUiThread(() -> {
+                                if (webView != null) webView.reload();
+                            });
+                        } catch (Throwable e) {
+                            Log.w(TAG, "engine health check failed", e);
+                        }
+                    }
+                }, "engine-health").start();
             }
         }
     }

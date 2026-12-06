@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import shutil
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +16,15 @@ from .manuscript import Manuscript, save_json
 from .schemas import TranslationSettings
 
 PROJECT_MARKER = "META-INF/et-project.json"
+
+# Lightweight per-project metadata cache. ``manuscript.json`` can be several
+# megabytes; the project list only needs ten small fields. ``summary.json``
+# holds exactly those fields plus two internal stamps that tie it to the
+# manuscript file, so a stale summary is detected without parsing the book.
+_PROJECT_SUMMARY_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+_SUMMARY_LOCK = threading.Lock()
+_SUMMARY_INTERNAL_KEYS = ("_ms_mtime_ns", "_ms_size")
+_SUMMARY_REQUIRED_KEYS = ("book_id", "units", "translated", "characters")
 
 
 def new_book_id(source: Path) -> str:
@@ -44,6 +54,8 @@ def delete_project(book_id: str) -> dict[str, Any]:
     except Exception:
         pass
     shutil.rmtree(target)
+    with _SUMMARY_LOCK:
+        _PROJECT_SUMMARY_CACHE.pop(raw, None)
     return {"book_id": raw, "title": title, "deleted": True}
 
 
@@ -55,6 +67,11 @@ def p_original(book_id: str, ext: str = ".epub") -> Path:
 
 def p_manuscript(book_id: str) -> Path:
     return project_dir(book_id) / "manuscript.json"
+
+
+def p_summary(book_id: str) -> Path:
+    """Tiny metadata file mirroring the fields ``list_projects`` needs."""
+    return project_dir(book_id) / "summary.json"
 
 
 def p_wal(book_id: str) -> Path:
@@ -261,8 +278,15 @@ def _replay_wal(ms: Manuscript) -> None:
 
 
 def save_manuscript(ms: Manuscript) -> None:
-    save_json(p_manuscript(ms.book_id), ms.to_dict())
+    ms_dict = ms.to_dict()
+    save_json(p_manuscript(ms.book_id), ms_dict)
     clear_wal(ms.book_id)
+    # Keep the tiny project-list summary in step with the manuscript so the
+    # next startup (and every /api/projects) never parses the full book.
+    try:
+        _write_project_summary(ms.book_id, ms_dict)
+    except OSError:
+        pass
 
 
 def load_manuscript(book_id: str) -> Manuscript:
@@ -406,6 +430,7 @@ def rollback(book_id: str) -> str:
         raise FileNotFoundError("No rollback point available")
     data = read_json(project_dir(book_id) / "history" / items[-1], {})
     ms = Manuscript.from_dict(data["manuscript"])
+    # save_manuscript refreshes summary.json and the in-memory entry.
     save_manuscript(ms)
     if data.get("termbook") is not None:
         save_json(p_termbook(book_id), data["termbook"])
@@ -419,7 +444,10 @@ def formats_label(fmt: str) -> str:
 
 def text_char_count(text: Any) -> int:
     """Count non-whitespace characters for the UI's 字数 display."""
-    return len(re.sub(r"\s+", "", str(text or "")))
+    # ``str.split()`` splits on exactly the same whitespace set as ``\s+``,
+    # so summing the part lengths is identical to stripping whitespace
+    # but avoids a regex pass over every slot of every unit.
+    return sum(len(part) for part in str(text or "").split())
 
 
 def manuscript_char_counts(ms_data: dict[str, Any]) -> tuple[int, int]:
@@ -435,27 +463,88 @@ def manuscript_char_counts(ms_data: dict[str, Any]) -> tuple[int, int]:
     return total, done
 
 
+def _build_project_summary(book_id: str, ms_data: dict[str, Any]) -> dict[str, Any]:
+    """The ten fields the project list shows, computed from a manuscript dict."""
+    ms_data = ms_data if isinstance(ms_data, dict) else {}
+    units = [u for doc in ms_data.get("documents", []) or []
+             for u in (doc.get("units", []) or [])]
+    done = sum(1 for u in units
+               if u.get("translation") is not None or u.get("status") == "blank")
+    fmt = ms_data.get("source_format", "epub")
+    characters, characters_done = manuscript_char_counts(ms_data)
+    return {
+        "book_id": book_id,
+        "title": ms_data.get("title", book_id),
+        "units": len(units),
+        "translated": done,
+        "characters": characters,
+        "characters_done": characters_done,
+        "note_links": len(ms_data.get("note_links", []) or []),
+        "created_at": ms_data.get("created_at", ""),
+        "format": fmt,
+        "format_label": formats_label(fmt),
+    }
+
+
+def _write_project_summary(book_id: str, ms_data: dict[str, Any]) -> dict[str, Any]:
+    """Persist ``summary.json`` stamped with the manuscript's identity.
+
+    The stamp is ``(st_mtime_ns, st_size)`` of ``manuscript.json``; a summary
+    whose stamp no longer matches is ignored, so a crash between the two writes
+    can only cost one re-read, never a wrong number.
+    """
+    st = p_manuscript(book_id).stat()
+    stamp = (st.st_mtime_ns, st.st_size)
+    summary = _build_project_summary(book_id, ms_data)
+    payload = dict(summary)
+    payload["_ms_mtime_ns"] = stamp[0]
+    payload["_ms_size"] = stamp[1]
+    save_json(p_summary(book_id), payload)
+    with _SUMMARY_LOCK:
+        _PROJECT_SUMMARY_CACHE[book_id] = (stamp, summary)
+    return summary
+
+
+def _cached_summary(book_id: str, stamp: tuple[int, int]) -> dict[str, Any] | None:
+    """Return a summary for ``stamp`` from memory or from ``summary.json``."""
+    with _SUMMARY_LOCK:
+        hit = _PROJECT_SUMMARY_CACHE.get(book_id)
+    if hit is not None and hit[0] == stamp:
+        return dict(hit[1])
+    raw = read_json(p_summary(book_id), None)
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("_ms_mtime_ns") != stamp[0] or raw.get("_ms_size") != stamp[1]:
+        return None
+    if any(key not in raw for key in _SUMMARY_REQUIRED_KEYS):
+        return None
+    summary = {k: v for k, v in raw.items() if k not in _SUMMARY_INTERNAL_KEYS}
+    with _SUMMARY_LOCK:
+        _PROJECT_SUMMARY_CACHE[book_id] = (stamp, summary)
+    return dict(summary)
+
+
 def list_projects() -> list[dict[str, Any]]:
     out = []
     for d in sorted(config.PROJECTS_DIR.glob("*")):
-        if not d.is_dir() or not p_manuscript(d.name).exists():
+        if not d.is_dir():
             continue
-        ms_data = read_json(p_manuscript(d.name), {})
-        units = [u for doc in ms_data.get("documents", []) for u in doc.get("units", [])]
-        done = sum(1 for u in units
-                   if u.get("translation") is not None or u.get("status") == "blank")
-        fmt = ms_data.get("source_format", "epub")
-        characters, characters_done = manuscript_char_counts(ms_data)
-        out.append({
-            "book_id": d.name,
-            "title": ms_data.get("title", d.name),
-            "units": len(units),
-            "translated": done,
-            "characters": characters,
-            "characters_done": characters_done,
-            "note_links": len(ms_data.get("note_links", [])),
-            "created_at": ms_data.get("created_at", ""),
-            "format": fmt,
-            "format_label": formats_label(fmt),
-        })
+        ms_path = p_manuscript(d.name)
+        try:
+            st = ms_path.stat()
+        except OSError:
+            continue
+        stamp = (st.st_mtime_ns, st.st_size)
+        summary = _cached_summary(d.name, stamp)
+        if summary is None:
+            # Cold or stale: parse the manuscript once, then leave a summary
+            # behind so this cost is paid at most once per save.
+            ms_data = read_json(ms_path, {})
+            if not isinstance(ms_data, dict):
+                ms_data = {}
+            try:
+                summary = _write_project_summary(d.name, ms_data)
+            except OSError:
+                summary = _build_project_summary(d.name, ms_data)
+        out.append(summary)
     return out

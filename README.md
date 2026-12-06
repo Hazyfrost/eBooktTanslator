@@ -26,6 +26,7 @@ icon是用procreate画的。
 ├── assets/              # 应用图标
 ├── launcher.py          # Windows 托盘启动器源码
 ├── run.py               # 本地服务统一启动入口
+├── start_linux.sh       # Linux 启动脚本
 ├── Dockerfile
 ├── requirements.txt
 └── pyproject.toml
@@ -88,5 +89,6 @@ docker run -p 8765:8765 ebook-translator
 
 - `ANDROID_SDK_ROOT`
 - `JAVA_HOME`
+- `GRADLE_HOME`
 - `PYTHON`（可选，默认 `python`）
 

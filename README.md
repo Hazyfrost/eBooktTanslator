@@ -44,7 +44,7 @@ python -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-### Windows 运行与打包
+### Windows 运行
 
 直接启动本地工作台：
 
@@ -52,13 +52,9 @@ python -m venv .venv
 .venv\Scripts\python.exe run.py
 ```
 
-打包干净的 Windows 发行版（不含本机 `.venv` 与个人数据，附带 `首次安装依赖.bat`）：
 
-```powershell
-.venv\Scripts\python.exe scripts/package_release.py
-```
 
-### Linux 运行与打包
+### Linux 运行
 
 安装并启动：
 
@@ -66,11 +62,7 @@ python -m venv .venv
 ./scripts/install_linux.sh
 ```
 
-或打包干净的 Linux 源码发行包：
 
-```bash
-python3 scripts/pack_linux_bundle.py
-```
 
 或使用 Docker：
 
@@ -78,17 +70,3 @@ python3 scripts/pack_linux_bundle.py
 docker build -t ebook-translator .
 docker run -p 8765:8765 ebook-translator
 ```
-
-### Android 离线版打包
-
-```powershell
-.\mobile\build_apk.ps1 -Abi arm64-v8a
-```
-
-打包前需通过环境变量指定构建工具链：
-
-- `ANDROID_SDK_ROOT`
-- `JAVA_HOME`
-- `GRADLE_HOME`
-- `PYTHON`（可选，默认 `python`）
-

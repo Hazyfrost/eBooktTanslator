@@ -70,6 +70,7 @@ class TranslationSettings(BaseModel):
     points_per_chapter: int = 5
     key_sentence_ratio: float = 0.05
     recall_sensitivity: Literal["low", "medium", "high"] = "medium"
+    cross_template_recall: bool = True
     # Text-PDF quality gate and Calibre-derived export (per book).
     pdf_quality_block: bool = True
     pdf_gibberish_threshold: float = 0.28

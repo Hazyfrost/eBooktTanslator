@@ -76,6 +76,47 @@ def _latin_phrase(body: str, lang: str = "en") -> bool:
     return False
 
 
+# Citation rule: original titles / quoted passages are annotated in parentheses
+# on purpose (see CITATION_ANNOTATION_RULE). Such a parenthetical is legitimate
+# when the model marked it (⟪T:...⟫ / ⟪P:...⟫) or when it reproduces a
+# title/quote that the source itself carries. Only *prose* brackets that were
+# copied verbatim stay reportable.
+CITATION_MARKER_RE = re.compile(r"⟪\s*[TP]\s*:\s*([^⟫]{1,200}?)\s*⟫")
+QUOTE_CHARS = "\"'“”‘’「」『』《》〈〉"
+TITLE_HINT_RE = re.compile(
+    r"(?:[" + QUOTE_CHARS + r"]|《|〈|title|book|novel|poem|essay|treatise|"
+    r"volume|chapter|article|journal|review|magazine|newspaper|opera|play|"
+    r"letter|speech|manifesto|report|edition|translation)",
+    re.IGNORECASE,
+)
+
+
+def _is_citation_gloss(body: str, source: str, lang: str = "en") -> bool:
+    """Is this parenthetical an intentional original-title / quotation gloss?
+
+    True when the bracket body is short (a title or a quoted phrase rather than
+    copied prose), or when the source itself presents that text as a title or a
+    quotation. Long verbatim prose brackets are never exempted.
+    """
+    text = (body or "").strip()
+    if not text:
+        return False
+    if len(text) > 160 or len(text.split()) > 24:
+        return False
+    if any(ch in text for ch in QUOTE_CHARS):
+        return True
+    if TITLE_HINT_RE.search(text):
+        return True
+    # The source marks the same text as a title/quote (e.g. *Le Capital*).
+    if text in (source or ""):
+        for m in re.finditer(re.escape(text), source or "", re.IGNORECASE):
+            before = (source or "")[max(0, m.start() - 2):m.start()]
+            after = (source or "")[m.end():m.end() + 2]
+            if any(ch in before + after for ch in QUOTE_CHARS + "*_«»"):
+                return True
+    return False
+
+
 def untranslated_brackets(source: str, translation: str,
                           allowed: list[str] | tuple[str, ...] | set[str] = (),
                           lang: str = "en") -> list[str]:
@@ -84,6 +125,11 @@ def untranslated_brackets(source: str, translation: str,
     Only source phrases are considered, so translator-added ``（Marx）`` style
     annotations are not reported. ``allowed`` additionally exempts known names
     and glossary terms. ``lang`` selects the source-language residue detector.
+
+    Parentheticals required by the citation rule — original book/article titles
+    and quoted passages — are exempt: they are either emitted through
+    ``⟪T:...⟫`` / ``⟪P:...⟫`` markers or reproduce a title/quote the source
+    itself carries. Copied source *prose* inside brackets is still reported.
     """
     allow = {_norm(a) for a in allowed}
     src = {
@@ -92,13 +138,17 @@ def untranslated_brackets(source: str, translation: str,
     }
     if not src:
         return []
+    marked = {_norm(m.group(1)) for m in CITATION_MARKER_RE.finditer(translation or "")}
     out: list[str] = []
     for full, body in bracket_bodies(translation):
         if CJK_RE.search(body) or not _latin_phrase(body, lang):
             continue
         key = _norm(body)
-        if key in src and key not in allow and full not in out:
-            out.append(full)
+        if key not in src or key in allow or full in out:
+            continue
+        if key in marked or _is_citation_gloss(body, source, lang):
+            continue
+        out.append(full)
     return out
 
 
@@ -382,6 +432,18 @@ EMOTION_TONE_BOUNDARY = (
     "感叹号、排比、重复、呼语与语气词要按中文习惯落实到译文里，但不得新增原文没有的评价。"
 )
 
+# Citation rule: original titles and quoted passages are glossed in parentheses
+# so the reader can trace them back to the source. Third-language material
+# (Latin/French/German inside an English book) is already handled by
+# FOREIGN_LANGUAGE_RULE and must not get a second gloss.
+CITATION_ANNOTATION_RULE = (
+    "【引用文献与引文（重要）】遇到引用文献（书名、篇名、著作名、文章名等）时，译出后须在括号内注明书中原文献名称，"
+    "格式为「中译名（原文献名）」；遇到引用内容（引文、原话、直接引语）时，译出后须在括号内注明原文，"
+    "格式为「译文（原文）」。括注只写原文献名或原文本身，不加解释、不加评论。"
+    "例外：若该文献名或引用内容并非原书的主要源语言（例如英文书中的拉丁文、法文、德文等第三语言书名或引文），"
+    "则不强制追加该括注，按【非主语言片段】规则处理即可。"
+)
+
 FOREIGN_LANGUAGE_RULE = (
     "【非主语言片段（重要）】正文里若出现与【源语言】不同的文字（例如英语书中的法语词或整句），"
     "先原样保留该外文片段，再紧跟一个中文全角括号注明语种和译意，"
@@ -464,12 +526,12 @@ def system_prompt(settings: TranslationSettings, glossary_text: str,
         "图片规则：图片内文字由用户另选图片、在后续图片翻译流程中单独处理；本次正文翻译不要改写图片相关描述，图注照常翻译。"
     )
     template_block = ""
-    if template_text.strip():
-        template_block = ("\n【翻译模板（用户保存的可复用要求）】\n" + template_text.strip()
+    if str(template_text or "").strip():
+        template_block = ("\n【翻译模板（用户保存的可复用要求）】\n" + str(template_text or "").strip()
                           + "\n" + TEMPLATE_BOUNDARY)
     reference_block = ""
-    if reference_method.strip():
-        reference_block = ("\n【参考中译本的翻译方法（只模仿方法）】\n" + reference_method.strip()
+    if str(reference_method or "").strip():
+        reference_block = ("\n【参考中译本的翻译方法（只模仿方法）】\n" + str(reference_method or "").strip()
                            + "\n" + REFERENCE_METHOD_BOUNDARY)
     lang_block = languages.system_block(settings.source_language)
     # PHILOLOGICAL_PROTOCOL first: byte-stable prefix for DeepSeek prefix cache.
@@ -486,6 +548,7 @@ def system_prompt(settings: TranslationSettings, glossary_text: str,
 {LOCALIZATION_BOUNDARY}
 {emotion_block}
 {foreign_block}
+{CITATION_ANNOTATION_RULE}
 {terminology_block}
 {sentence_flow}
 【括号内文字（重要）】原文圆括号 ( )、方括号 [ ] 以及中文括号内的自然语言文字，一律要照常译成简体中文，包括夹注、编者按、参见说明、引文出处中的说明文字、[sic]、[emphasis added] 等。不得把括号内容整段照抄成{pl}原文，不得删去括号内容，不得把括号内文字当成可省略的注释或已有的译者括注。括号形式本身按原文保留（方括号仍是方括号）。只有被明确列为 locked 的片段（脚注序号、纯数字、文献编号键、URL、空白）才原样返回。
@@ -586,6 +649,8 @@ def user_prompt(unit: Unit, bundle: dict[str, Any], settings: TranslationSetting
                      "只有在语义、术语和上下文都完全一致时才可沿用；"
                      "与本书术语表或原文冲突时，必须按本书术语表和原文重译。\n"
                      + bundle["memory_hint"])
+    if bundle.get("skill_hints"):
+        parts.append(str(bundle["skill_hints"]))
     if name_hints:
         parts.append(name_hints)
     if bundle.get("foreign_terms"):

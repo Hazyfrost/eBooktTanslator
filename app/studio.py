@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (alignment_cache, config, formats, local_review, model_cache, parallel,
-               references, sampling, store, templates, usage, voice)
+               references, sampling, store, template_learner, templates, usage, voice)
 from .manuscript import save_json
 
 SESSIONS_DIR = config.DATA_DIR / "template_sessions"
@@ -31,13 +31,15 @@ MAX_PAIRS = 400
 MAX_DEEP_PAIRS = 1600
 MAX_LEARNING_SAMPLES = 320
 MAX_PICK_SAMPLES = 32
-MAX_DEEP_SAMPLES = 1200
 DEEP_CHUNK = 40
 LEARNING_LEVELS = {
-    "quick": {"samples": 8, "label": "快速抽样"},
-    "standard": {"samples": 32, "label": "标准抽样"},
+    "quick": {"samples": 12, "label": "快速抽样"},
+    "standard": {"samples": 36, "label": "标准抽样"},
     "deep": {"samples": None, "label": "深度整本"},
 }
+MAX_DEEP_SAMPLES = 240
+V3_CRAFT_KEYS = ("genre", "genre_craft", "universal_craft", "exemplars",
+                 "quality_warning")
 _CANCEL_PROBE: Any = lambda: False
 
 
@@ -98,7 +100,8 @@ def _blank() -> dict[str, Any]:
         "method": [], "avoid": [], "notes": "", "glossary": [],
         "pairs_total": 0, "learned_by": "", "kind": "book",
         "voice_stats": {}, "excluded": [], "books": [], "signals": {},
-        "local_review": {},
+        "local_review": {}, "genre": "", "genre_craft": [],
+        "universal_craft": [], "exemplars": [], "quality_warning": "",
     }
 
 
@@ -114,7 +117,8 @@ def load(sid: str) -> dict[str, Any]:
     if not isinstance(data, dict) or not data.get("id"):
         raise ValueError("模板学习会话不存在")
     out = {**_blank(), **data}
-    for key in ("method", "avoid", "glossary", "samples", "differences"):
+    for key in ("method", "avoid", "glossary", "samples", "differences",
+                "genre_craft", "universal_craft", "exemplars"):
         if not isinstance(out.get(key), list):
             out[key] = []
     return out
@@ -454,15 +458,41 @@ def _reference_template_context(template_id: str) -> str:
     return "\n".join(lines)[:6000]
 
 
+def _craft_method_lines(profile: dict[str, Any]) -> list[str]:
+    """Readable one-line summaries derived from v3 craft rules (display only)."""
+    lines: list[str] = []
+    for row in (profile.get("genre_craft") or [])[:8]:
+        if not isinstance(row, dict):
+            continue
+        text = (f"【{str(row.get('dimension') or '体裁技法')[:12]}】"
+                f"{str(row.get('trigger') or '')[:60]} → {str(row.get('operation') or '')[:120]}")
+        pitfall = str(row.get("literal_pitfall") or "").strip()
+        if pitfall:
+            text += f"；避开直译：{pitfall[:60]}"
+        text = re.sub(r"\s+", " ", text).strip()[:METHOD_CHARS]
+        if text and text not in lines:
+            lines.append(text)
+    for row in (profile.get("universal_craft") or [])[:4]:
+        if not isinstance(row, dict):
+            continue
+        text = (f"【通用·{str(row.get('dimension') or '技法')[:12]}】"
+                f"{str(row.get('trigger') or '')[:60]} → {str(row.get('operation') or '')[:120]}")
+        text = re.sub(r"\s+", " ", text).strip()[:METHOD_CHARS]
+        if text and text not in lines:
+            lines.append(text)
+    return lines[:MAX_METHOD]
+
+
 def learn(samples: list[dict[str, Any]], differences: list[dict[str, Any]],
           adapter: Any = None, level: str = "standard",
           local_context: Any = "", instruction: str = "",
           reference_template_id: str = "") -> dict[str, Any]:
-    """Learn a profile at quick / standard / deep depth.
+    """Learn a ``learned-template/v3`` profile at quick / standard / deep depth.
 
-    Deep mode splits the retained *author* pairs into bounded model calls and
-    merges the resulting rules; it is still explicitly capped by
-    MAX_DEEP_SAMPLES so one book cannot cause an unbounded bill.
+    All extraction, chunking, cross-chunk synthesis, evidence grounding and
+    platitude pruning live in :mod:`app.template_learner`; this wrapper only
+    adapts studio's inputs (focus instruction, reference template, local review
+    context) and derives readable ``method`` lines for the legacy UI list.
     """
     level = _normalize_level(level)
     base_context = (local_review.context(local_context)
@@ -470,86 +500,42 @@ def learn(samples: list[dict[str, Any]], differences: list[dict[str, Any]],
                     else str(local_context or ""))
     focus = str(instruction or "").strip()[:1600]
     reference = _reference_template_context(reference_template_id)
-    prefix = ""
-    if focus:
-        prefix += ("【本次学习重点（用户指令；在不违反翻译事实与安全规则的前提下优先学习）】\n"
-                   + focus + "\n\n")
-    if reference:
-        prefix += reference + "\n\n"
-    if prefix:
-        base_context = prefix + base_context
-    if level != "deep" or adapter is None or len(samples) <= DEEP_CHUNK:
-        got = _learn_once(samples, differences, adapter, base_context)
-        got["learned_by"] = got.get("learned_by", "local") + ("-deep" if level == "deep" else "")
-        return got
-
-    profiles = []
-    for start in range(0, len(samples), DEEP_CHUNK):
-        if cancel_requested():
-            raise parallel.CancelledError("用户取消了学习")
-        chunk = samples[start:start + DEEP_CHUNK]
-        chunk_context = (local_review.context(
-            local_context, [str(x.get("local_ref") or "") for x in chunk])
-            if isinstance(local_context, dict) else base_context)
-        got = _learn_once(chunk, differences, adapter, chunk_context)
-        prof = got.get("profile") or {}
-        if prof.get("method") or prof.get("terms"):
-            profiles.append(prof)
-    if not profiles:
-        local = _local_profile(samples, len(samples), differences)
-        local["signals"] = _sample_signals(samples)
-        return {"profile": local, "learned_by": "local-deep"}
-
-    methods: list[str] = []
-    avoids: list[str] = []
-    terms: list[dict[str, str]] = []
-    seen_terms: set[str] = set()
-    for prof in profiles:
-        for line in prof.get("method") or []:
-            text = str(line).strip()
-            if text and text not in methods:
-                methods.append(text)
-        for line in prof.get("avoid") or []:
-            text = str(line).strip()
-            if text and text not in avoids:
-                avoids.append(text)
-        for row in prof.get("terms") or []:
-            if not isinstance(row, dict):
-                continue
-            source = str(row.get("source", "")).strip()
-            target = str(row.get("target", "")).strip()
-            if source and target and source.lower() not in seen_terms:
-                seen_terms.add(source.lower())
-                terms.append({"source": source[:120], "target": target[:120]})
-    concrete = [str(x).strip() for x in _local_profile(samples, len(samples), differences).get("method", [])[:3]]
-    merged: list[str] = []
-    for line in concrete + methods:
-        if line and line not in merged:
-            merged.append(line)
-    profile = {"method": merged[:MAX_METHOD], "avoid": avoids[:6],
-               "terms": terms[:20], "signals": _sample_signals(samples)}
-    return {"profile": profile, "learned_by": "model-deep"}
+    signals = _sample_signals(samples)
+    got = template_learner.learn_v3(
+        samples, differences, adapter, level=level, signals=signals,
+        focus=focus, reference=reference, local_context=base_context,
+        cancel_probe=cancel_requested, cache_mod=model_cache)
+    profile = got.get("profile") if isinstance(got.get("profile"), dict) else {}
+    profile = template_learner.clean_v3_profile(profile) or {
+        "schema": "learned-template/v3", "genre": "", "scope": focus[:200],
+        "signals": signals, "genre_craft": [], "universal_craft": [],
+        "exemplars": [], "avoid": [], "terms": [],
+        "quality_warning": "未能提炼出可用的体裁技法；请补充更多双语对照样本。",
+        "provenance": {"level": level, "samples": len(samples)},
+    }
+    profile["signals"] = signals
+    profile["scope"] = profile.get("scope") or focus[:200]
+    profile["method"] = _craft_method_lines(profile)
+    return {"profile": profile,
+            "learned_by": str(got.get("learned_by") or "template_learner.learn_v3")}
 
 
 # ---------- analysis ----------
 
 def _pick_samples(pairs: list[dict[str, Any]],
                   level: str = "standard") -> list[dict[str, Any]]:
-    """Even spread over author pairs; the depth controls the sample cap."""
-    usable = [p for p in pairs
-              if p.get("confidence") in ("high", "medium") and not p.get("note")]
-    if not usable:
-        usable = [p for p in pairs if not p.get("note")]
-    if not usable:
-        return []
+    """Craft-stratified sample pick; the depth controls the sample cap."""
     cap = LEARNING_LEVELS[_normalize_level(level)]["samples"] or MAX_DEEP_SAMPLES
-    if len(usable) > cap:
-        step = len(usable) / cap
-        usable = [usable[min(len(usable) - 1, int(i * step))]
-                  for i in range(cap)]
-    return [{"unit_id": p.get("unit_id", ""), "source": p.get("source", ""),
-             "target": p.get("target", ""), "confidence": p.get("confidence", "")}
-            for p in usable]
+    picked = template_learner.pick_craft_samples(list(pairs or []), cap)
+    out: list[dict[str, Any]] = []
+    for row in picked:
+        out.append({"unit_id": row.get("unit_id", ""),
+                    "source": row.get("source") or row.get("src") or "",
+                    "target": row.get("target") or row.get("tgt") or "",
+                    "confidence": row.get("confidence", ""),
+                    "craft_tags": list(row.get("craft_tags") or []),
+                    "local_ref": row.get("local_ref", "")})
+    return out
 
 
 def _glossary_from_pairs(pairs: list[dict[str, Any]],
@@ -739,6 +725,11 @@ def _run_one(reference_path: Path, original_path: Path | None = None,
         "method": profile.get("method") or [],
         "avoid": profile.get("avoid") or [],
         "glossary": glossary,
+        "genre": str(profile.get("genre") or "")[:40],
+        "genre_craft": list(profile.get("genre_craft") or []),
+        "universal_craft": list(profile.get("universal_craft") or []),
+        "exemplars": list(profile.get("exemplars") or []),
+        "quality_warning": str(profile.get("quality_warning") or "")[:240],
         "notes": "",
         "learned_by": learned["learned_by"],
         "voice_stats": counts,
@@ -837,6 +828,65 @@ def _merge_glossary(books: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
     return rows[:40], conflicts[:20]
 
 
+def _merge_genre(books: list[dict[str, Any]]) -> str:
+    """Most frequent non-empty genre across the merged books."""
+    counts: dict[str, int] = {}
+    for book in books:
+        genre = str(book.get("genre") or "").strip()[:40]
+        if genre:
+            counts[genre] = counts.get(genre, 0) + 1
+    if not counts:
+        return ""
+    return sorted(counts.items(), key=lambda x: x[1], reverse=True)[0][0]
+
+
+def _merge_craft(books: list[dict[str, Any]], key: str, cap: int) -> list[dict[str, Any]]:
+    """Dedupe craft rules by (dimension, trigger), summing support_count."""
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    for book in books:
+        for row in book.get(key) or []:
+            if not isinstance(row, dict):
+                continue
+            trigger = str(row.get("trigger") or "")
+            if not trigger:
+                continue
+            k = (str(row.get("dimension") or ""), trigger)
+            if k in merged:
+                merged[k]["support_count"] = int(merged[k].get("support_count", 1) or 1) + 1
+            else:
+                merged[k] = dict(row)
+    rows = sorted(merged.values(),
+                  key=lambda r: int(r.get("support_count", 1) or 1), reverse=True)
+    return rows[:cap]
+
+
+def _merge_exemplars(books: list[dict[str, Any]], cap: int) -> list[dict[str, Any]]:
+    """Keep the first distinct exemplars (by source text) across books."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for book in books:
+        for row in book.get("exemplars") or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("source") or "").strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(dict(row))
+            if len(out) >= cap:
+                return out
+    return out
+
+
+def _merge_quality_warning(books: list[dict[str, Any]]) -> str:
+    """Surface the first real warning; never invent one."""
+    for book in books:
+        text = str(book.get("quality_warning") or "").strip()
+        if text:
+            return text[:240]
+    return ""
+
+
 def analyze_many(items: list[dict[str, Any]], adapter: Any = None,
                  name: str = "", level: str = "standard",
                  instruction: str = "",
@@ -864,6 +914,11 @@ def analyze_many(items: list[dict[str, Any]], adapter: Any = None,
             "method": one.get("method") or [],
             "avoid": one.get("avoid") or [],
             "glossary": one.get("glossary") or [],
+            "genre": one.get("genre") or "",
+            "genre_craft": one.get("genre_craft") or [],
+            "universal_craft": one.get("universal_craft") or [],
+            "exemplars": one.get("exemplars") or [],
+            "quality_warning": one.get("quality_warning") or "",
             "voice_stats": one.get("voice_stats") or {},
             "excluded_count": len(one.get("excluded") or []),
             "differences": one.get("differences") or [],
@@ -927,6 +982,11 @@ def analyze_many(items: list[dict[str, Any]], adapter: Any = None,
         "method": method,
         "avoid": _merge_avoid(ok),
         "glossary": glossary,
+        "genre": _merge_genre(ok),
+        "genre_craft": _merge_craft(ok, "genre_craft", 8),
+        "universal_craft": _merge_craft(ok, "universal_craft", 4),
+        "exemplars": _merge_exemplars(ok, 6),
+        "quality_warning": _merge_quality_warning(ok),
         "conflicts": conflicts,
         "samples": [],
         "pairs_total": total_pairs,
@@ -1124,6 +1184,10 @@ def _reference_only_session(paths: list[Path], name: str,
     avoids: list[str] = []
     samples: list[dict[str, Any]] = []
     ref_ids: list[str] = []
+    genre = ""
+    genre_craft: list[dict[str, Any]] = []
+    universal_craft: list[dict[str, Any]] = []
+    exemplars: list[dict[str, Any]] = []
     books: list[dict[str, Any]] = []
     paragraphs = 0
     for path in paths:
@@ -1155,6 +1219,17 @@ def _reference_only_session(paths: list[Path], name: str,
         for row in rec.get("samples") or []:
             if isinstance(row, dict) and len(samples) < MAX_SAMPLES:
                 samples.append(row)
+        if not genre:
+            genre = str(profile.get("genre") or rec.get("genre") or "").strip()[:40]
+        for row in profile.get("genre_craft") or []:
+            if isinstance(row, dict) and len(genre_craft) < 8:
+                genre_craft.append(dict(row))
+        for row in profile.get("universal_craft") or []:
+            if isinstance(row, dict) and len(universal_craft) < 4:
+                universal_craft.append(dict(row))
+        for row in profile.get("exemplars") or []:
+            if isinstance(row, dict) and len(exemplars) < 6:
+                exemplars.append(dict(row))
         stats = rec.get("stats") or {}
         paragraphs += int(stats.get("paragraphs", 0) or 0)
         books.append({"name": path.stem, "original": "", "side": "reference",
@@ -1176,6 +1251,14 @@ def _reference_only_session(paths: list[Path], name: str,
                   "excluded_pairs": 0, "differences": 0},
         "differences": [], "samples": samples, "pairs_total": 0,
         "method": methods, "avoid": avoids, "glossary": [], "notes": "",
+        "genre": genre,
+        "genre_craft": genre_craft,
+        "universal_craft": universal_craft,
+        "exemplars": exemplars,
+        "quality_warning": (
+            "只有中文译本、没有原文对照：只能学到中文风格，无法做双语对照的"
+            "体裁译法学习。补上原文（双语对照）才能解锁完整的对照式译法学习。"
+        ),
         "learned_by": "local" if not use_model else "model",
         "voice_stats": {}, "excluded": [], "books": books,
         "reference_ids": ref_ids,
@@ -1235,6 +1318,83 @@ def merge_preview(sid: str, template_id: str) -> dict[str, Any]:
     }
 
 
+def _merge_v3_profiles(target: dict[str, Any], learned: dict[str, Any],
+                       session: dict[str, Any]) -> dict[str, Any] | None:
+    """Union two ``learned-template/v3`` profiles into one canonical v3 card.
+
+    ``v2`` profiles are dropped outright: the archive is v3-only now.
+    """
+    target = template_learner.clean_v3_profile(target) or {}
+    learned = template_learner.clean_v3_profile(learned) or {}
+    if not target and not learned:
+        return None
+
+    def _union(key: str, cap: int) -> list[dict[str, Any]]:
+        rows: dict[tuple[str, str], dict[str, Any]] = {}
+        for src in (target, learned):
+            for row in src.get(key) or []:
+                if not isinstance(row, dict):
+                    continue
+                trigger = str(row.get("trigger") or "")
+                if not trigger:
+                    continue
+                k = (str(row.get("dimension") or ""), trigger)
+                if k in rows:
+                    rows[k]["support_count"] = (int(rows[k].get("support_count", 1) or 1)
+                                                + int(row.get("support_count", 1) or 1))
+                else:
+                    rows[k] = dict(row)
+        return sorted(rows.values(),
+                      key=lambda r: int(r.get("support_count", 1) or 1),
+                      reverse=True)[:cap]
+
+    exemplars: list[dict[str, Any]] = []
+    seen_ex: set[str] = set()
+    for src in (target, learned):
+        for row in src.get("exemplars") or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("source") or "").strip().lower()
+            if not key or key in seen_ex:
+                continue
+            seen_ex.add(key)
+            exemplars.append(dict(row))
+            if len(exemplars) >= 6:
+                break
+
+    terms: list[dict[str, str]] = []
+    seen_terms: set[str] = set()
+    for src in (target, learned):
+        for row in src.get("terms") or []:
+            if not isinstance(row, dict) or not row.get("source") or not row.get("target"):
+                continue
+            key = str(row["source"]).strip().lower()
+            if key and key not in seen_terms:
+                seen_terms.add(key)
+                terms.append({"source": str(row["source"])[:120],
+                              "target": str(row["target"])[:120]})
+
+    provenance = dict(learned.get("provenance") or {})
+    provenance.update(target.get("provenance") or {})
+    provenance["merged_from"] = str(session.get("id", ""))
+    profile = {
+        "schema": "learned-template/v3",
+        "genre": str(target.get("genre") or learned.get("genre") or "")[:40],
+        "scope": str(target.get("scope") or learned.get("scope") or "")[:200],
+        "signals": dict(learned.get("signals") or {}) | dict(target.get("signals") or {}),
+        "genre_craft": _union("genre_craft", 8),
+        "universal_craft": _union("universal_craft", 4),
+        "exemplars": exemplars[:6],
+        "avoid": list(dict.fromkeys(
+            [str(x) for x in list(target.get("avoid") or []) + list(learned.get("avoid") or [])]))[:6],
+        "terms": terms[:40],
+        "quality_warning": str(target.get("quality_warning")
+                               or learned.get("quality_warning") or "")[:240],
+        "provenance": provenance,
+    }
+    return template_learner.clean_v3_profile(profile) or profile
+
+
 def merge_into_template(sid: str, template_id: str) -> dict[str, Any]:
     """Append one learned session to an existing template without replacing it."""
     session = load(sid)
@@ -1258,34 +1418,9 @@ def merge_into_template(sid: str, template_id: str) -> dict[str, Any]:
     lp = learned.get("learned_profile") if isinstance(learned.get("learned_profile"), dict) else {}
     tp = old_fields.get("learned_profile") if isinstance(old_fields.get("learned_profile"), dict) else {}
     if lp or tp:
-        profile = dict(tp or lp)
-        rules, seen_rules = [], set()
-        for row in list(tp.get("rules") or []) + list(lp.get("rules") or []):
-            if not isinstance(row, dict):
-                continue
-            key = (str(row.get("dimension", "")), str(row.get("instruction", "")))
-            if key not in seen_rules:
-                seen_rules.add(key)
-                rules.append(row)
-        terms, seen_terms = [], set()
-        for row in list(tp.get("terms") or []) + list(lp.get("terms") or []):
-            if isinstance(row, dict) and row.get("source") and row.get("target"):
-                key = str(row["source"]).lower()
-                if key not in seen_terms:
-                    seen_terms.add(key)
-                    terms.append(row)
-        profile.update({
-            "schema": "learned-template/v2", "rules": rules[:20],
-            "avoid": list(dict.fromkeys(
-                [str(x) for x in list(tp.get("avoid") or []) + list(lp.get("avoid") or [])]))[:10],
-            "terms": terms[:40],
-            "signals": dict(lp.get("signals") or {}) | dict(tp.get("signals") or {}),
-        })
-        provenance = dict(lp.get("provenance") or {})
-        provenance.update(tp.get("provenance") or {})
-        provenance["merged_from"] = str(session.get("id", ""))
-        profile["provenance"] = provenance
-        merged_fields["learned_profile"] = profile
+        profile = _merge_v3_profiles(tp, lp, session)
+        if profile:
+            merged_fields["learned_profile"] = profile
     # The target template's own terminology wins on conflict; only append new
     # source terms from the learned session.
     glossary = [dict(x) for x in (old_fields.get("glossary") or [])
@@ -1455,8 +1590,91 @@ def update(sid: str, payload: dict[str, Any]) -> dict[str, Any]:
                 break
         return out
 
+    def craft_rows(value: Any, cap: int) -> list[dict[str, Any]]:
+        """Accept dict rows or JSON text; keep only rows with a trigger."""
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (ValueError, TypeError):
+                return []
+        if not isinstance(value, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for row in value:
+            if not isinstance(row, dict):
+                continue
+            trigger = str(row.get("trigger") or "").strip()[:80]
+            operation = str(row.get("operation") or "").strip()[:180]
+            if not trigger or not operation:
+                continue
+            item = {
+                "dimension": str(row.get("dimension") or "")[:24],
+                "trigger": trigger,
+                "operation": operation,
+                "literal_pitfall": str(row.get("literal_pitfall") or "")[:120],
+                "evidence": row.get("evidence") if isinstance(row.get("evidence"), dict) else {},
+                "support_count": int(row.get("support_count", 1) or 1),
+            }
+            if row.get("why_genre_specific"):
+                item["why_genre_specific"] = str(row["why_genre_specific"])[:120]
+            out.append(item)
+            if len(out) >= cap:
+                break
+        return out
+
+    def exemplar_rows(value: Any, cap: int) -> list[dict[str, Any]]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (ValueError, TypeError):
+                return []
+        if not isinstance(value, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for row in value:
+            if not isinstance(row, dict):
+                continue
+            source = str(row.get("source") or "").strip()[:160]
+            target = str(row.get("target") or "").strip()[:160]
+            if not source or not target:
+                continue
+            out.append({
+                "scope_tag": str(row.get("scope_tag") or "genre")[:12],
+                "dimension": str(row.get("dimension") or "")[:24],
+                "source": source,
+                "literal_pitfall": str(row.get("literal_pitfall") or "")[:160],
+                "target": target,
+                "note": str(row.get("note") or "")[:100],
+                "pair_ref": str(row.get("pair_ref") or "")[:24],
+            })
+            if len(out) >= cap:
+                break
+        return out
+
+    craft_changed = False
+    if "genre" in payload:
+        session["genre"] = str(payload.get("genre") or "").strip()[:40]
+    if "scope" in payload:
+        scope = str(payload.get("scope") or "").strip()[:200]
+        origin = dict(session.get("origin") or {})
+        if scope:
+            origin["original_title"] = scope
+        session["origin"] = origin
+    if "genre_craft" in payload:
+        session["genre_craft"] = craft_rows(payload.get("genre_craft"), 8)
+        craft_changed = True
+    if "universal_craft" in payload:
+        session["universal_craft"] = craft_rows(payload.get("universal_craft"), 4)
+        craft_changed = True
+    if "exemplars" in payload:
+        session["exemplars"] = exemplar_rows(payload.get("exemplars"), 6)
+    if "quality_warning" in payload:
+        session["quality_warning"] = str(payload.get("quality_warning") or "").strip()[:240]
     if "method" in payload:
         session["method"] = lines(payload.get("method"), MAX_METHOD)
+    elif craft_changed:
+        # Craft lists are the source of truth; keep the readable list in sync.
+        session["method"] = _craft_method_lines(session)
     if "avoid" in payload:
         session["avoid"] = lines(payload.get("avoid"), 4)
     if "notes" in payload:
@@ -1481,65 +1699,19 @@ def update(sid: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def structured_profile(session: dict[str, Any]) -> dict[str, Any]:
-    """Machine-first learning archive stored alongside the human-readable text."""
+    """Canonical ``learned-template/v3`` archive stored beside the readable text.
+
+    The v3 card is the only machine-readable shape now: ``v2`` is gone. Craft
+    rules, exemplars and the quality warning come from the session itself;
+    ``provenance`` and ``signals`` are always preserved so a merged template
+    can still be traced back to the books it was learned from.
+    """
     origin = session.get("origin") or {}
     stats = session.get("stats") or {}
     sig = session.get("signals") or _sample_signals(session.get("samples") or [])
     scope = str(origin.get("original_title") or origin.get("reference_name") or "").strip()
     if session.get("kind") == "category":
-        scope = scope or f"{len([b for b in session.get('books') or [] if not b.get('error')])} 本对照书"
-    def evidence_for(dimension: str) -> str:
-        pairs = sig.get("pairs") or stats.get("pairs", 0)
-        if dimension in ("断句", "句长"):
-            if sig.get("sentence_ratio") is not None:
-                return (f"sentence_ratio={sig.get('sentence_ratio')}; "
-                        f"avg_sentence_chars={sig.get('avg_target_sentence_chars', '')}")
-            return f"pairs={pairs}"
-        if dimension == "标点":
-            if sig.get("comma_per_100") is not None:
-                return (f"comma/100={sig.get('comma_per_100')}; "
-                        f"semicolon/100={sig.get('semicolon_per_100', '')}; "
-                        f"dash/100={sig.get('dash_per_100', '')}")
-            return f"pairs={pairs}"
-        if dimension in ("专名", "专名/括注", "括注"):
-            if sig.get("pairs"):
-                return (f"latin_pairs={sig.get('latin_pairs', 0)}/{pairs}; "
-                        f"paren_pairs={sig.get('paren_pairs', 0)}/{pairs}")
-            return f"pairs={pairs}"
-        if dimension == "版本":
-            return f"edition_differences={len(session.get('differences') or [])}"
-        return f"pairs={pairs}"
-    rules: list[dict[str, str]] = []
-    for raw in session.get("method") or []:
-        text = re.sub(r"\s+", " ", str(raw)).strip()[:METHOD_CHARS]
-        if not text:
-            continue
-        m = re.match(r"^【([^】]{1,20})】\s*(.*)$", text)
-        if m:
-            dimension, instruction = m.group(1), m.group(2)
-        else:
-            instruction = text
-            dimension = "通用"
-            if re.search(r"断句|长句|句长|拆分|短句", text):
-                dimension = "断句"
-            elif re.search(r"标点|逗号|分号|破折号|冒号", text):
-                dimension = "标点"
-            elif re.search(r"专名|括注|术语|人名|地名", text):
-                dimension = "专名/括注"
-            elif re.search(r"被动|句法|语序|抽象名词", text):
-                dimension = "句法"
-            elif re.search(r"版本|删节|增补", text):
-                dimension = "版本"
-            elif re.search(r"语气|修辞", text):
-                dimension = "语气/修辞"
-        rules.append({"dimension": dimension, "instruction": instruction,
-                      "evidence": evidence_for(dimension)})
-        if len(rules) >= MAX_METHOD:
-            break
-    terms = [{"source": str(r.get("source", ""))[:120],
-              "target": str(r.get("target", ""))[:120]}
-             for r in (session.get("glossary") or [])
-             if isinstance(r, dict) and r.get("source") and r.get("target")][:40]
+        scope = scope or f"{len([b for b in session.get('books') or [] if not b.get('error')])} 本书合集"
     signals = {k: v for k, v in sig.items()
                if isinstance(v, (int, float, str)) and len(str(v)) < 80}
     provenance = {
@@ -1554,11 +1726,37 @@ def structured_profile(session: dict[str, Any]) -> dict[str, Any]:
         "excluded_non_author": len(session.get("excluded") or []),
         "edition_differences": len(session.get("differences") or []),
     }
-    return {"schema": "learned-template/v2", "scope": scope,
-            "signals": signals, "rules": rules,
-            "avoid": [str(x).strip()[:METHOD_CHARS]
-                      for x in (session.get("avoid") or []) if str(x).strip()][:6],
-            "terms": terms, "provenance": provenance}
+    terms = [{"source": str(r.get("source", ""))[:120],
+              "target": str(r.get("target", ""))[:120]}
+             for r in (session.get("glossary") or [])
+             if isinstance(r, dict) and r.get("source") and r.get("target")][:40]
+    raw = {
+        "schema": "learned-template/v3",
+        "genre": str(session.get("genre") or "")[:40],
+        "scope": scope[:200],
+        "signals": signals,
+        "genre_craft": [r for r in (session.get("genre_craft") or []) if isinstance(r, dict)],
+        "universal_craft": [r for r in (session.get("universal_craft") or []) if isinstance(r, dict)],
+        "exemplars": [r for r in (session.get("exemplars") or []) if isinstance(r, dict)],
+        "avoid": [str(x).strip()[:METHOD_CHARS]
+                  for x in (session.get("avoid") or []) if str(x).strip()][:6],
+        "terms": terms,
+        "quality_warning": str(session.get("quality_warning") or "")[:240],
+        "provenance": provenance,
+    }
+    cleaned = template_learner.clean_v3_profile(raw)
+    if cleaned is None:
+        cleaned = {"schema": "learned-template/v3", "genre": raw["genre"],
+                   "scope": raw["scope"], "signals": signals,
+                   "genre_craft": [], "universal_craft": [], "exemplars": [],
+                   "avoid": raw["avoid"], "terms": terms,
+                   "quality_warning": raw["quality_warning"],
+                   "provenance": provenance}
+    # Provenance and signals are never dropped by the cleaner.
+    cleaned["provenance"] = provenance
+    cleaned["signals"] = signals
+    cleaned["scope"] = cleaned.get("scope") or scope[:200]
+    return cleaned
 
 
 def review_session_local(sid: str) -> dict[str, Any]:

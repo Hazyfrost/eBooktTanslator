@@ -7,3 +7,13 @@ python-multipart>=0.0.9
 pymupdf>=1.24,<2
 # Build-time only: freezes launcher.py into the exe. Not needed to run the app.
 pyinstaller>=6,<7
+# Built-in pdf2epub kernel (engines/pdf2epub) lightweight CPU dependencies.
+# These are enough for PDF pre-processing / EPUB assembly without any OCR model.
+PyYAML>=6.0
+Pillow>=10.0
+numpy>=1.26
+opencv-python-headless>=4.10
+pikepdf>=9.0
+# Optional: Paddle OCR is NOT required. Install it yourself to enable full local
+# free PDF OCR (0 Token), e.g. `pip install paddlepaddle paddleocr` (CPU) or
+# `pip install paddlepaddle-gpu` (NVIDIA CUDA). See README "安装依赖".

@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from . import (batch_runner, batching, chinese, config, connections, context, epub_io, facts, footnotes, foreign, formats,
                glossary, languages, images as image_mod, names, outline, parallel, qa,
-               termref, references, rules, speed, store, templates, termbook, usage)
+               termref, references, rules, skill_recall, speed, store, templates, termbook, usage)
 try:
     from .core_terms import CORE_TERMS
 except ImportError:  # packaged mobile builds must still boot if the dict is absent
@@ -308,6 +308,23 @@ class Pipeline:
         # The book's temporary template (workbench editor) is layered over the
         # bound global template; ``effective`` is what the model receives.
         self.template = state.get("effective") or state.get("template")
+        # Cross-template skill recall: learned skills from OTHER templates are
+        # indexed once per run and matched against each unit's source text.
+        self._skill_index = None
+        if getattr(self.settings, "cross_template_recall", True):
+            try:
+                exclude_ids: set[str] = set()
+                if isinstance(self.template, dict) and self.template.get("id"):
+                    tid = str(self.template["id"])
+                    exclude_ids.add(tid)
+                    for _node in (templates.chain(tid) or []):
+                        if isinstance(_node, dict) and _node.get("id"):
+                            exclude_ids.add(str(_node["id"]))
+                self._skill_index = skill_recall.build_skill_index(
+                    templates.public().get("templates") or [],
+                    exclude_ids=exclude_ids)
+            except Exception:
+                self._skill_index = None
         template_terms = (templates.glossary_entries(self.template["fields"])
                           if self.template else [])
         # Priority: book/manual glossary -> confirmed termbook -> template
@@ -687,6 +704,15 @@ class Pipeline:
         show_samples = (not bare_context and allow_samples
                         and bool(self.style_ctx.get("samples"))
                         and (self._style_sample_budget > 0 or bool(bundle.get("key_unit"))))
+        if self._skill_index:
+            try:
+                hit = skill_recall.recall_for_text(self._skill_index, unit.source_plain())
+            except Exception:
+                hit = None
+            if hit:
+                bundle["skill_hints"] = skill_recall.format_recall_block(hit)
+                _names = [str(s.get("name") or s.get("id") or "") for s in (hit.get("skills") or [])]
+                self._log(f"skill recall: {unit.unit_id} <- {', '.join(n for n in _names if n) or 'hit'}")
         user = rules.user_prompt(unit, bundle, self.settings, self.ms.title,
                                  self.ms.annotated_names,
                                  self.style_ctx if show_samples else None,
@@ -960,6 +986,18 @@ class Pipeline:
             if getattr(u, "translation", None)
         ]
 
+        _batch_skill_block = ""
+        if self._skill_index:
+            try:
+                _combined_src = "\n".join(str(u.source_plain() or "") for u in units)
+                _hit = skill_recall.recall_for_text(self._skill_index, _combined_src)
+            except Exception:
+                _hit = None
+            if _hit:
+                _batch_skill_block = "\n\n" + skill_recall.format_recall_block(_hit)
+                _names = [str(s.get("name") or s.get("id") or "") for s in (_hit.get("skills") or [])]
+                self._log(f"skill recall (batch {len(units)}u): {', '.join(n for n in _names if n) or 'hit'}")
+
         def complete_fn(prompt: str, *, purpose: str = "translate",
                         max_tokens: int | None = None) -> Any:
             res = self._complete(self._batch_system_text(), prompt, purpose,
@@ -968,6 +1006,12 @@ class Pipeline:
                 self._account(res)
                 results_log.append(res)
             return res
+
+        def _complete_with_skill(prompt: str, *, purpose: str = "translate",
+                                 max_tokens: int | None = None) -> Any:
+            if _batch_skill_block:
+                prompt = str(prompt) + _batch_skill_block
+            return complete_fn(prompt, purpose=purpose, max_tokens=max_tokens)
 
         def single_fetch_fn(unit: Any) -> dict[str, Any]:
             return self._translate_fetch(unit, "", False, bare_context=False)
@@ -1015,7 +1059,7 @@ class Pipeline:
 
         res = batch_runner.execute_dynamic_batch(
             units,
-            complete_fn=complete_fn,
+            complete_fn=_complete_with_skill,
             single_fetch_fn=single_fetch_fn,
             on_commit_unit=on_commit_unit,
             book_title=self.ms.title,

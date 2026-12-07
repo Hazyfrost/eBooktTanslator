@@ -223,6 +223,7 @@
               <div class="row2">
                 <div><label class="check"><input id="draftAnnot" type="checkbox" checked/> 难译词原词括注</label></div>
                 <div><label class="check"><input id="draftNames" type="checkbox" checked/> 人名首次括注原名</label></div>
+                <div><label class="check"><input id="crossTemplateRecall" type="checkbox" checked/> 翻译时自动按需借用其他模板局部技法（0 Token 路由）</label></div>
               </div>
               <label class="lbl">临时术语约定（每行 source =&gt; target）</label>
               <textarea id="draftGlossary" rows="3" placeholder="capital => 资本&#10;value-form => 价值形式"></textarea>
@@ -754,6 +755,21 @@
         <div id="parSummary" class="out"></div>
         <div id="parDiffs" class="diffs"></div>
         <div id="parSamples" class="samples"></div>
+        <h3>体裁定位与技法（learned-template/v3）</h3>
+        <div id="parQualityWarn" class="quality-warn" hidden></div>
+        <div class="row2">
+          <div><label class="lbl">体裁定位</label><input id="parGenre" type="text" maxlength="40" placeholder="例如：19世纪现实主义长篇小说"/></div>
+          <div><label class="lbl">体裁范围说明</label><input id="parScope" type="text" maxlength="200" placeholder="例如：叙事体、第三人称全知视角"/></div>
+        </div>
+        <div class="crafthead"><b>体裁专属技法</b><span class="cap">换一种类型就不适用</span>
+          <button id="btnParGenreCraftAdd" class="mini" type="button">+ 新增技法</button></div>
+        <div id="parGenreCraft" class="craftlist"></div>
+        <div class="crafthead"><b>跨类型通用技法</b><span class="cap">任何体裁都适用的反翻译腔手法</span>
+          <button id="btnParUniversalCraftAdd" class="mini" type="button">+ 新增技法</button></div>
+        <div id="parUniversalCraft" class="craftlist"></div>
+        <div class="crafthead"><b>黄金双语对照范例</b><span class="cap">原文 / ❌常见直译腔 / ✅本书译法 / 要点</span>
+          <button id="btnParExemplarAdd" class="mini" type="button">+ 新增对照范例</button></div>
+        <div id="parExemplars" class="exemplarlist"></div>
         <h3>AI 学到的方法要点（可删改）</h3>
         <div id="parMethodList" class="methodlist"></div>
         <label class="lbl">方法要点（每行一条，可直接编辑）</label>
@@ -866,7 +882,24 @@
                 <tbody id="tplGlossaryBody"></tbody>
               </table>
             </div>
+            <div class="crafthead"><b>体裁定位与技法（learned-template/v3）</b>
+              <span class="cap">来自模板学习结果，可在此直接编辑</span></div>
+            <div id="tplQualityWarn" class="quality-warn" hidden></div>
+            <div class="row2">
+              <div><label class="lbl">体裁定位</label><input id="tplGenre" type="text" maxlength="40" placeholder="例如：19世纪现实主义长篇小说"/></div>
+              <div><label class="lbl">体裁范围说明</label><input id="tplScope" type="text" maxlength="200" placeholder="例如：叙事体、第三人称全知视角"/></div>
+            </div>
+            <div class="crafthead"><b>体裁专属技法</b><span class="cap">换一种类型就不适用</span>
+              <button id="btnTplGenreCraftAdd" class="mini" type="button">+ 新增技法</button></div>
+            <div id="tplGenreCraft" class="craftlist"></div>
+            <div class="crafthead"><b>跨类型通用技法</b><span class="cap">任何体裁都适用</span>
+              <button id="btnTplUniversalCraftAdd" class="mini" type="button">+ 新增技法</button></div>
+            <div id="tplUniversalCraft" class="craftlist"></div>
+            <div class="crafthead"><b>黄金双语对照范例</b><span class="cap">原文 / ❌常见直译腔 / ✅本书译法 / 要点</span>
+              <button id="btnTplExemplarAdd" class="mini" type="button">+ 新增对照范例</button></div>
+            <div id="tplExemplars" class="exemplarlist"></div>
             <label class="check"><input id="tplEnabled" type="checkbox" checked/> 启用该模板</label>
+            <label class="check"><input id="tplAllowCrossRecall" type="checkbox"/> 允许其他书按需借用本模板局部技法</label>
             <label class="lbl">模板自带的参考中译本</label>
             <div id="tplRefPicker" class="refchecks"></div>
             <div id="tplEditOut" class="out"></div>
@@ -946,7 +979,7 @@
         <input id="ocrTitle" type="text" placeholder="例如：逻辑学（上）"/>
         <label class="lbl">识别引擎模式</label>
         <select id="ocrMode">
-          <option value="local_gpu">本地 GPU 高性能 (pdf2epub · 0 Token)</option>
+          <option value="local_gpu">本地高性能 (内置 pdf2epub · 0 Token)</option>
           <option value="vision">视觉大模型省流版 (无 GPU / 轻量)</option>
         </select>
         <div id="ocrLocalOpts">

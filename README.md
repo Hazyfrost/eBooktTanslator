@@ -19,6 +19,7 @@ icon是用procreate画的。
 ```
 .
 ├── app/                 # FastAPI 后端、翻译管线与 Web 前端
+├── engines/pdf2epub/    # 内置 pdf2epub 内核（PDF 预处理 / 版面还原 / EPUB 组装）
 ├── mobile/              # Android 离线版（Chaquopy + WebView）
 ├── packaging/           # Linux 等平台打包入口与配置
 ├── scripts/             # 打包、同步与校验脚本
@@ -42,6 +43,27 @@ python -m venv .venv
 # Linux / macOS:
 .venv/bin/python -m pip install -r requirements.txt
 ```
+
+### 关于 PDF 识别（OCR）依赖
+
+- **核心依赖已包含内置 `pdf2epub` 内核**：`requirements.txt` 中的 `PyYAML`、`Pillow`、`numpy`、`opencv-python-headless`、`pikepdf` 等轻量 CPU 依赖即可完成 PDF 预处理、版面还原与 EPUB 组装，**无需任何 OCR 模型**。
+- **Paddle OCR 为可选组件**：不安装时，「识别 PDF」页面会自动使用**视觉大模型模式**（消耗 Token）；安装后可启用**完全本地、免费、0 Token** 的 PDF OCR（纯 Paddle 模式，无需 MinerU）。
+- 安装后重启应用，在「识别 PDF」页点击「刷新自检」即可看到 Paddle 状态（GPU / CPU）。
+
+**CPU 版（通用，无需显卡）：**
+
+```bash
+pip install paddlepaddle paddleocr
+```
+
+**NVIDIA GPU 版（CUDA 12.6 预编译轮子）：**
+
+```bash
+pip install paddlepaddle-gpu -i https://www.paddlepaddle.org.cn/packages/stable/cu126/ && pip install paddleocr
+```
+
+> 其他 CUDA 版本请参考 PaddlePaddle 官方安装索引：<https://www.paddlepaddle.org.cn/install/quick>（将上面的 `cu126` 换成对应版本，如 `cu118`、`cu123`）。
+> 若使用独立虚拟环境，可通过环境变量 `ET_PDF2EPUB_OCR_PYTHON`（或 `IP2E_OCR__PYTHON`）指向该环境的 Python 解释器。
 
 ### Windows 运行：
 

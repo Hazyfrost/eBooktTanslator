@@ -66,3 +66,9 @@ data/translation_memory.json
 
 docs/
 native_window/
+data/pdf2epub_runtime/
+engines/pdf2epub/projects/
+engines/pdf2epub/logs/
+engines/pdf2epub/output/
+engines/pdf2epub/cache/
+engines/pdf2epub/config.yaml

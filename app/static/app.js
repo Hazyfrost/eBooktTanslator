@@ -1089,6 +1089,7 @@ function fillSettings(cfg) {
   $("foreignPolicy").value = cfg.foreign_language_policy || "keep_annotate";
   $("chineseVariant").value = cfg.chinese_variant || "none";
   $("includeAppendix").checked = cfg.include_image_appendix !== false;
+  $("crossTemplateRecall").checked = cfg.cross_template_recall !== false;
   $("exportAppendix").checked = cfg.include_image_appendix !== false;
   const policy = cfg.image_policy || "keep_images";
   document.querySelectorAll('input[name="imagePolicy"]').forEach((r) => { r.checked = r.value === policy; });
@@ -1133,6 +1134,7 @@ function readSettings(forceConfirm) {
     annotation_per_paragraph: $("draftAnnot").checked,
     annotation_scope: "hard_terms",
     annotate_person_names: $("draftNames").checked,
+    cross_template_recall: $("crossTemplateRecall").checked,
     image_policy: document.querySelector('input[name="imagePolicy"]:checked').value,
     image_confirmed: !!(S.imageConfirmed || S.imageTouched || forceConfirm),
     include_image_appendix: $("includeAppendix").checked,
@@ -3901,6 +3903,218 @@ function renderTemplates(bound) {
   fillTplEditor(tplEdit(S.tplEditId));
 }
 
+/* ---------------- learned-template/v3 craft & exemplar cards ---------------- */
+const CRAFT_DIMENSIONS = ["句法重组", "词性转换", "衔接与断句", "选词与语域",
+  "修辞与节奏", "对话与语气", "专名与文化词", "标点习惯"];
+const CRAFT_CAPS = { genre_craft: 8, universal_craft: 4, exemplars: 6 };
+
+function craftDimensionOptions(selected) {
+  const list = CRAFT_DIMENSIONS.slice();
+  const cur = String(selected || "").trim();
+  if (cur && list.indexOf(cur) < 0) list.unshift(cur);
+  return list.map((d) => "<option value='" + esc(d) + "'" +
+    (d === cur ? " selected" : "") + ">" + esc(d) + "</option>").join("");
+}
+
+function craftCardHtml(row, i, kind) {
+  row = row || {};
+  const genre = kind === "genre_craft";
+  return "<div class='craft-card' data-kind='" + esc(kind) + "' data-i='" + i + "'>" +
+    "<div class='craftrow'>" +
+      "<select class='cdim'>" + craftDimensionOptions(row.dimension) + "</select>" +
+      "<input type='text' class='ctrigger' maxlength='80' placeholder='触发条件（什么情况下用）' value='" + esc(row.trigger || "") + "'/>" +
+      "<button type='button' class='mini cdel'>删除</button>" +
+    "</div>" +
+    "<input type='text' class='coperation' maxlength='180' placeholder='具体手法（怎么改）' value='" + esc(row.operation || "") + "'/>" +
+    "<input type='text' class='cpitfall pitfall-bad' maxlength='120' placeholder='❌ 直译反例（照字面译会怎样）' value='" + esc(row.literal_pitfall || "") + "'/>" +
+    (genre ? "<input type='text' class='cwhy' maxlength='120' placeholder='为什么只适用于这个体裁' value='" + esc(row.why_genre_specific || "") + "'/>" : "") +
+    "</div>";
+}
+
+function exemplarCardHtml(row, i) {
+  row = row || {};
+  const tag = row.scope_tag === "universal" ? "universal" : "genre";
+  return "<div class='exemplar-card' data-i='" + i + "'>" +
+    "<div class='craftrow'>" +
+      "<select class='escope'>" +
+        "<option value='genre'" + (tag === "genre" ? " selected" : "") + ">体裁专属</option>" +
+        "<option value='universal'" + (tag === "universal" ? " selected" : "") + ">跨类型通用</option>" +
+      "</select>" +
+      "<select class='edim'>" + craftDimensionOptions(row.dimension) + "</select>" +
+      "<button type='button' class='mini edel'>删除</button>" +
+    "</div>" +
+    "<input type='text' class='esource' maxlength='160' placeholder='原文' value='" + esc(row.source || "") + "'/>" +
+    "<input type='text' class='epitfall pitfall-bad' maxlength='160' placeholder='❌ 常见直译腔' value='" + esc(row.literal_pitfall || "") + "'/>" +
+    "<input type='text' class='etarget target-good' maxlength='160' placeholder='✅ 本书译法' value='" + esc(row.target || "") + "'/>" +
+    "<input type='text' class='enote' maxlength='100' placeholder='要点（为什么这样译）' value='" + esc(row.note || "") + "'/>" +
+    "</div>";
+}
+
+function craftListHtml(rows, kind) {
+  const list = (rows || []).map((r, i) => craftCardHtml(r, i, kind)).join("");
+  return list || "<div class='cap'>还没有技法条目，点右上角「+ 新增技法」添加。</div>";
+}
+
+function exemplarListHtml(rows) {
+  const list = (rows || []).map((r, i) => exemplarCardHtml(r, i)).join("");
+  return list || "<div class='cap'>还没有对照范例，点右上角「+ 新增对照范例」添加。</div>";
+}
+
+function bindCraftCards(containerId, kind, onChange) {
+  const box = $(containerId);
+  if (!box) return;
+  box.querySelectorAll(".craft-card button.cdel").forEach((el) => {
+    el.onclick = () => {
+      const card = el.closest(".craft-card");
+      if (card) card.remove();
+      if (onChange) onChange();
+    };
+  });
+}
+
+function bindExemplarCards(containerId, onChange) {
+  const box = $(containerId);
+  if (!box) return;
+  box.querySelectorAll(".exemplar-card button.edel").forEach((el) => {
+    el.onclick = () => {
+      const card = el.closest(".exemplar-card");
+      if (card) card.remove();
+      if (onChange) onChange();
+    };
+  });
+}
+
+function addCraftCard(containerId, kind, onChange) {
+  const box = $(containerId);
+  if (!box) return;
+  const count = box.querySelectorAll(".craft-card").length;
+  if (count >= (CRAFT_CAPS[kind] || 8)) {
+    out("parOut", "<span class='warn'>最多 " + (CRAFT_CAPS[kind] || 8) + " 条技法。</span>");
+    return;
+  }
+  if (!box.querySelector(".craft-card")) box.innerHTML = "";
+  box.insertAdjacentHTML("beforeend", craftCardHtml({}, count, kind));
+  bindCraftCards(containerId, kind, onChange);
+  const inputs = box.querySelectorAll(".craft-card:last-child input");
+  if (inputs.length) inputs[0].focus();
+}
+
+function addExemplarCard(containerId, onChange) {
+  const box = $(containerId);
+  if (!box) return;
+  const count = box.querySelectorAll(".exemplar-card").length;
+  if (count >= CRAFT_CAPS.exemplars) {
+    out("parOut", "<span class='warn'>最多 " + CRAFT_CAPS.exemplars + " 条对照范例。</span>");
+    return;
+  }
+  if (!box.querySelector(".exemplar-card")) box.innerHTML = "";
+  box.insertAdjacentHTML("beforeend", exemplarCardHtml({}, count));
+  bindExemplarCards(containerId, onChange);
+  const inputs = box.querySelectorAll(".exemplar-card:last-child input");
+  if (inputs.length) inputs[0].focus();
+}
+
+function collectCraftCards(containerId, kind) {
+  const box = $(containerId);
+  if (!box) return [];
+  const rows = [];
+  box.querySelectorAll(".craft-card").forEach((card) => {
+    const val = (sel) => {
+      const el = card.querySelector(sel);
+      return el ? String(el.value || "").trim() : "";
+    };
+    const row = {
+      dimension: val(".cdim") || "句法重组",
+      trigger: val(".ctrigger").slice(0, 80),
+      operation: val(".coperation").slice(0, 180),
+      literal_pitfall: val(".cpitfall").slice(0, 120),
+    };
+    if (kind === "genre_craft") row.why_genre_specific = val(".cwhy").slice(0, 120);
+    if (!row.trigger && !row.operation) return;
+    rows.push(row);
+  });
+  return rows.slice(0, CRAFT_CAPS[kind] || 8);
+}
+
+function collectExemplarCards(containerId) {
+  const box = $(containerId);
+  if (!box) return [];
+  const rows = [];
+  box.querySelectorAll(".exemplar-card").forEach((card) => {
+    const val = (sel) => {
+      const el = card.querySelector(sel);
+      return el ? String(el.value || "").trim() : "";
+    };
+    const row = {
+      scope_tag: val(".escope") === "universal" ? "universal" : "genre",
+      dimension: val(".edim") || "句法重组",
+      source: val(".esource").slice(0, 160),
+      literal_pitfall: val(".epitfall").slice(0, 160),
+      target: val(".etarget").slice(0, 160),
+      note: val(".enote").slice(0, 100),
+    };
+    if (!row.source && !row.target) return;
+    rows.push(row);
+  });
+  return rows.slice(0, CRAFT_CAPS.exemplars);
+}
+
+function renderQualityWarn(id, text) {
+  const el = $(id);
+  if (!el) return;
+  const msg = String(text || "").trim();
+  el.textContent = msg ? "⚠ " + msg : "";
+  el.hidden = !msg;
+}
+
+function renderCraftBlock(prefix, profile) {
+  profile = profile || {};
+  if ($(prefix + "Genre")) $(prefix + "Genre").value = profile.genre || "";
+  if ($(prefix + "Scope")) $(prefix + "Scope").value = profile.scope || "";
+  renderQualityWarn(prefix + "QualityWarn", profile.quality_warning);
+  if ($(prefix + "GenreCraft")) {
+    $(prefix + "GenreCraft").innerHTML = craftListHtml(profile.genre_craft, "genre_craft");
+    bindCraftCards(prefix + "GenreCraft", "genre_craft");
+  }
+  if ($(prefix + "UniversalCraft")) {
+    $(prefix + "UniversalCraft").innerHTML = craftListHtml(profile.universal_craft, "universal_craft");
+    bindCraftCards(prefix + "UniversalCraft", "universal_craft");
+  }
+  if ($(prefix + "Exemplars")) {
+    $(prefix + "Exemplars").innerHTML = exemplarListHtml(profile.exemplars);
+    bindExemplarCards(prefix + "Exemplars");
+  }
+}
+
+function collectCraftBlock(prefix) {
+  const res = {};
+  if ($(prefix + "Genre")) res.genre = String($(prefix + "Genre").value || "").trim().slice(0, 40);
+  if ($(prefix + "Scope")) res.scope = String($(prefix + "Scope").value || "").trim().slice(0, 200);
+  if ($(prefix + "GenreCraft")) res.genre_craft = collectCraftCards(prefix + "GenreCraft", "genre_craft");
+  if ($(prefix + "UniversalCraft")) res.universal_craft = collectCraftCards(prefix + "UniversalCraft", "universal_craft");
+  if ($(prefix + "Exemplars")) res.exemplars = collectExemplarCards(prefix + "Exemplars");
+  return res;
+}
+
+function bindCraftAddButtons(prefix, onChange) {
+  const g = $(prefix + "GenreCraftAdd");
+  if (g) g.onclick = () => addCraftCard(prefix + "GenreCraft", "genre_craft", onChange);
+  const u = $(prefix + "UniversalCraftAdd");
+  if (u) u.onclick = () => addCraftCard(prefix + "UniversalCraft", "universal_craft", onChange);
+  const e = $(prefix + "ExemplarAdd");
+  if (e) e.onclick = () => addExemplarCard(prefix + "Exemplars", onChange);
+}
+
+function studioCraftChanged() {
+  if (!STUDIO.session) return;
+  later("studiocraft", () => saveStudioDetails(true));
+}
+
+function tplCraftChanged() {
+  if (S.tplEditLoading) return;
+  later("tplcraft", () => saveTemplateEdit(true));
+}
+
 function fillTplEditor(t) {
   S.tplEditLoading = true;
   t = t || {};
@@ -3930,7 +4144,14 @@ function fillTplEditor(t) {
   $("tplPoints").value = f.points_per_chapter === undefined ? "" : f.points_per_chapter;
   $("tplRatio").value = f.key_sentence_ratio === undefined ? "" : f.key_sentence_ratio;
   renderTplGlossary(f.glossary || []);
+  renderCraftBlock("tpl", f.learned_profile || {});
+  bindCraftAddButtons("tpl", tplCraftChanged);
   $("tplEnabled").checked = t.enabled !== false;
+  // Stage 3: cross-template recall opt-in. Custom/new templates default to
+  // true; builtin tpl-* bases default to false when the field is absent.
+  const allowCross = t.allow_cross_recall === undefined
+    ? !/^tpl-/.test(String(t.id || "")) : !!t.allow_cross_recall;
+  $("tplAllowCrossRecall").checked = allowCross;
   $("tplRefPicker").innerHTML = tplRefPickerHtml(t.reference_ids || [], "class='tplref'");
   document.querySelectorAll("#tplRefPicker input.tplref").forEach((el) =>
     el.onchange = () => saveTemplateEdit(true));
@@ -4048,12 +4269,19 @@ function collectTplPayload() {
   const rows = collectTplGlossary();
   if (rows.length) fields.glossary = rows;
   const current = tplEdit(S.tplEditId);
-  const learnedProfile = current && current.fields && current.fields.learned_profile;
-  if (learnedProfile) fields.learned_profile = learnedProfile;
+  const baseProfile = (current && current.fields && current.fields.learned_profile) || {};
+  const craft = collectCraftBlock("tpl");
+  const learnedProfile = Object.assign({}, baseProfile, craft, {
+    schema: "learned-template/v3",
+  });
+  if (!learnedProfile.signals) learnedProfile.signals = {};
+  if (!learnedProfile.provenance) learnedProfile.provenance = {};
+  fields.learned_profile = learnedProfile;
   return {
     id: S.tplEditId, name: $("tplName").value.trim(), kind: $("tplKind").value,
     parent: $("tplParent").value, tags: $("tplTags").value, notes: $("tplNotes").value,
     fields: fields, enabled: $("tplEnabled").checked,
+    allow_cross_recall: $("tplAllowCrossRecall").checked,
     reference_ids: Array.from(document.querySelectorAll("#tplRefPicker input.tplref:checked"))
       .map((x) => x.value)
   };
@@ -4174,6 +4402,8 @@ async function deleteRequirement(id) {
 /* ---------------- template studio + book-local draft ---------------- */
 
 const STUDIO = { session: null, method: [], avoid: [], glossary: [], notes: "",
+                 genre: "", scope: "", quality_warning: "",
+                 genre_craft: [], universal_craft: [], exemplars: [],
                  lastSavedTemplateId: "" };
 
 function lines(text) {
@@ -4411,6 +4641,13 @@ function renderStudio() {
   $("parAvoid").value = (STUDIO.avoid || []).join("\n");
   $("parGlossary").value = (STUDIO.glossary || []).map((g) => g.source + " => " + g.target).join("\n");
   $("parNotes").value = STUDIO.notes || "";
+  renderCraftBlock("par", {
+    genre: STUDIO.genre, scope: STUDIO.scope,
+    quality_warning: STUDIO.quality_warning,
+    genre_craft: STUDIO.genre_craft, universal_craft: STUDIO.universal_craft,
+    exemplars: STUDIO.exemplars,
+  });
+  bindCraftAddButtons("par", studioCraftChanged);
   const methodList = (STUDIO.method || []).map((m, i) =>
     "<div class='methoditem'><span>" + esc(m) + "</span>" +
     "<button class='mini del' data-kind='method' data-i='" + i + "'>删除</button></div>").join("");
@@ -4546,6 +4783,12 @@ function applySession(s) {
   STUDIO.avoid = (s.avoid || []).slice();
   STUDIO.glossary = (s.glossary || []).slice();
   STUDIO.notes = s.notes || "";
+  STUDIO.genre = s.genre || "";
+  STUDIO.scope = s.scope || "";
+  STUDIO.quality_warning = s.quality_warning || "";
+  STUDIO.genre_craft = (s.genre_craft || []).slice();
+  STUDIO.universal_craft = (s.universal_craft || []).slice();
+  STUDIO.exemplars = (s.exemplars || []).slice();
   renderStudio();
 }
 
@@ -5043,11 +5286,17 @@ async function startLearnQueue() {
 }
 
 function studioDetails() {
+  const craft = collectCraftBlock("par");
   return {
     method: lines($("parMethod").value),
     avoid: lines($("parAvoid").value),
     notes: $("parNotes").value,
     glossary: parseGlossaryText($("parGlossary").value),
+    genre: craft.genre || "",
+    scope: craft.scope || "",
+    genre_craft: craft.genre_craft || [],
+    universal_craft: craft.universal_craft || [],
+    exemplars: craft.exemplars || [],
   };
 }
 
@@ -5059,6 +5308,10 @@ async function saveStudioDetails(silent) {
     STUDIO.session = r.session || STUDIO.session;
     STUDIO.method = d.method; STUDIO.avoid = d.avoid;
     STUDIO.glossary = d.glossary; STUDIO.notes = d.notes;
+    STUDIO.genre = d.genre; STUDIO.scope = d.scope;
+    STUDIO.genre_craft = d.genre_craft; STUDIO.universal_craft = d.universal_craft;
+    STUDIO.exemplars = d.exemplars;
+    STUDIO.quality_warning = STUDIO.session.quality_warning || STUDIO.quality_warning || "";
     if (!silent) out("parOut", "<span class='ok'>修改已保存。</span>");
   } catch (e) { out("parOut", "<span class='warn'>" + esc(e.message) + "</span>"); }
 }
@@ -5616,7 +5869,7 @@ function setupAutoSave() {
   ["tplName", "tplKind", "tplParent", "tplTags", "tplNotes", "tplCustom",
    "tplCustomClear", "tplStyle", "tplSyntax", "tplRhetoric", "tplRecall",
    "tplAnnot", "tplNames",
-   "tplPoints", "tplRatio", "tplEnabled"].forEach((id) => {
+   "tplPoints", "tplRatio", "tplEnabled", "tplAllowCrossRecall"].forEach((id) => {
     const el = $(id);
     if (!el) return;
     const ev = (el.tagName === "SELECT" || el.type === "checkbox") ? "change" : "input";
@@ -5631,7 +5884,7 @@ function setupAutoSave() {
   // Book-local temporary template: same debounce/blur rule, but its own
   // endpoint so it never becomes a global template by accident.
   ["draftCustom", "draftStyle", "draftSyntax", "draftRhetoric", "draftRecall",
-   "draftAnnot", "draftNames", "draftGlossary"].forEach((id) => {
+   "draftAnnot", "draftNames", "draftGlossary", "crossTemplateRecall"].forEach((id) => {
     const el = $(id);
     if (!el) return;
     const ev = (el.tagName === "SELECT" || el.type === "checkbox") ? "change" : "input";
@@ -7264,8 +7517,15 @@ async function loadPdfOcrStatus(refresh = false) {
       : ("沿用翻译台模型：<b>" + esc(m.label || m.provider || "自定义") + " / " + esc(m.model || "未指定") + "</b>" + vName
          + (m.has_key ? " <span class='ok'>（API Key 已就绪）</span>" : " <span class='warn'>（未配置 Key）</span>"));
 
+    // Contract v1 §3.2: engine_source / paddle_available / paddle_device / mineru_available / local_mode_label
+    const paddleAvailable = Boolean(r.paddle_available);
+    const paddleDevice = String(r.paddle_device || (paddleAvailable ? "cpu" : "none")).toLowerCase();
+    const mineruAvailable = Boolean(r.mineru_available);
+    const engineSource = String(r.engine_source || (r.available ? "embedded" : "missing")).toLowerCase();
+
     if ($("ocrMode") && !_ocrModeInitialized) {
-      $("ocrMode").value = r.default_mode || (r.available ? "local_gpu" : "vision");
+      const autoMode = r.default_mode || (paddleAvailable ? "local_gpu" : "vision");
+      $("ocrMode").value = autoMode;
       _ocrModeInitialized = true;
     }
     togglePdfOcrMode();
@@ -7278,21 +7538,41 @@ async function loadPdfOcrStatus(refresh = false) {
     }
 
     const doc = r.doctor || {};
-    const localLine = r.available
-      ? ("<span class='ok'>本地 GPU 引擎就绪</span> · "
-         + esc(doc.mineru && doc.mineru.ok ? "MinerU 就绪" : "MinerU 待检查") + " · "
-         + esc(doc.ocr && doc.ocr.ok ? "PP-OCRv6 就绪" : "PP-OCRv6 待检查"))
-      : ("<span class='warn'>本地 GPU 引擎不可用：</span>" + esc(r.reason || "未检测到 pdf2epub")
-         + (r.vision_available ? " <span class='ok'>· 已启用视觉省流版</span>" : ""));
+    const engineLine = engineSource === "embedded"
+      ? "<span class='ok'>内置已就绪</span>"
+      : (engineSource === "external"
+        ? "<span class='ok'>外置</span>"
+        : "<span class='warn'>未就绪</span>");
+    const paddleLine = paddleAvailable
+      ? ("<span class='ok'>" + (paddleDevice === "gpu" ? "GPU" : "CPU") + "</span>")
+      : "<span class='warn'>未安装 Paddle：可按 README 安装启用本地免费 OCR，当前可使用视觉大模型模式</span>";
+    const mineruLine = mineruAvailable
+      ? "<span class='ok'>已就绪</span>"
+      : "<span class='hint'>未安装，自动使用纯 Paddle 模式</span>";
+    const modeLabel = r.local_mode_label
+      ? ("<div class='hint' style='margin-top:4px'>本地模式：" + esc(r.local_mode_label) + "</div>")
+      : "";
+    const reasonLine = (!r.available && r.reason)
+      ? ("<div class='hint' style='margin-top:4px'>" + esc(r.reason) + "</div>")
+      : "";
+    const doctorLine = (doc.mineru || doc.ocr)
+      ? ("<div class='hint' style='margin-top:4px'>自检："
+         + esc(doc.ocr && doc.ocr.ok ? "PP-OCRv6 就绪" : "PP-OCRv6 待检查") + " · "
+         + esc(doc.mineru && doc.mineru.ok ? "MinerU 就绪" : "MinerU 待检查") + "</div>")
+      : "";
     box.innerHTML =
-      "<div>" + localLine + "</div>"
+      "<div>pdf2epub 内核：" + engineLine + "</div>"
+      + "<div>Paddle OCR：" + paddleLine + "</div>"
+      + "<div>MinerU：" + mineruLine + "</div>"
+      + modeLabel
+      + reasonLine
+      + doctorLine
       + (r.root ? ("<div class='hint' style='margin-top:4px'>本地引擎路径：" + esc(r.root) + "</div>") : "")
       + "<div style='margin-top:6px'>" + modelLine + "</div>";
   } catch (e) {
     box.innerHTML = "<span class='warn'>状态读取失败：" + esc(e.message) + "</span>";
   }
 }
-
 async function estimatePdfOcr() {
   try {
     const pdfPath = await resolvePdfOcrPath("ocrEstimateOut");

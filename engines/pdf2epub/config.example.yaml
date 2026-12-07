@@ -1,0 +1,83 @@
+# Intelligent PDF to EPUB - 示例配置
+# 复制为 config.yaml 后修改。环境变量可覆盖任意项：
+#   IP2E_OCR__MODEL=PP-OCRv6_small
+#   IP2E_AI__BASE_URL=https://api.deepseek.com/v1
+
+app:
+  data_dir: projects            # 每个书一个项目（SQLite + 产物）
+  log_dir: logs
+  output_dir: output
+  cache_dir: cache
+  log_level: INFO
+  keep_intermediates: true
+
+ocr:
+  engine: paddle_v6
+  model: PP-OCRv6_medium        # medium（默认）/ small / tiny
+  lang: ch
+  device: gpu                   # GPU 版 PaddlePaddle 3.3.1（CUDA 12.9 轮子）
+  python: ocr-venv/Scripts/python.exe
+  batch_size: 4
+  min_confidence: 0.75
+  retry_confidence: 0.85
+  max_side: 4000
+
+parser:
+  engine: mineru
+  cli: ../pdfRecognition/.mineru_venv/Scripts/mineru-kit.exe
+  home: models/mineru_home      # 自包含模型目录（MINERU_HOME），可为空用默认 ~/.mineru
+  tier: basic                   # flash / basic / standard / advanced
+  ocr_mode: ocr                 # auto / txt / ocr
+  timeout_sec: 1800
+  use_bundled_ocr_as_text: false
+
+image:
+  enabled: true
+  dpi: 400
+  profile: old_book             # light / old_book / aggressive
+  deskew: true
+  denoise: true
+  shadow_removal: true
+  dewarp: false
+  sauvola: false
+  preserve_original: true
+
+spread:
+  enabled: true                 # 双页扫描自动检测/分割（OCR 之前）
+  threshold: 0.45
+  min_aspect: 1.1
+  skip_first_page: true
+  deskew: true                  # 分割前对倾斜页纠偏
+  seam_margin_ratio: 0.002      # 中缝两侧各留 0.2% 边距，避免切字
+
+ai:
+  provider: openai_compatible
+  base_url: https://api.deepseek.com/v1
+  model: deepseek-chat
+  vision_model: ""
+  api_key_env: IP2E_API_KEY     # 只写环境变量名，绝不写密钥本身
+  temperature: 0.0
+  max_tokens: 4096
+  timeout_sec: 120
+  max_retries: 3
+  context_chars: 6000
+  concurrency: 2
+  budget_usd: 0
+  auto_threshold: 0.85
+  review_threshold: 0.65
+  max_change_ratio: 0.25
+  price_in_per_1k: 0
+  price_out_per_1k: 0
+  enable_vision_review: true
+
+epub:
+  language: zh
+  stylesheet: classic
+  run_epubcheck: true
+  epubcheck: tools/epubcheck/epubcheck.jar
+
+quality:
+  min_page_char_ratio: 0.35
+  max_duplicate_ratio: 0.05
+  footnote_link_required: true
+  fail_on_epubcheck_error: true

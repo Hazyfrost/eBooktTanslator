@@ -93,7 +93,7 @@
         <h2>概览</h2>
         <div id="workConnDetail" class="conn-detail">正在读取状态…</div>
       </section>
-      <div id="empty" class="empty">先在连接与模型中设置好模型，然后再导入电子书文件，选择本地项目，给出要求和选择模板后开始翻译。翻译完成后需要进行通篇审阅和修订提高准确率。默认导出文件和源文件格式相同，如果要导出为其他格式需要安装 Calibre。目前只支持翻译为中文。</div>
+      <div id="empty" class="empty">先在连接与模型中设置好模型，然后再导入电子书文件，选择本地项目，给出要求和选择模板后开始翻译。翻译完成后需要进行通篇审阅和修订提高准确率。默认导出文件和源文件格式相同，如果要导出为其他格式需要安装 Calibre。支持多语种任意互译与简繁本地化。</div>
       <div id="workspace" hidden>
         <div class="bookbar">
           <div><strong id="bookTitle"></strong><span id="bookMeta" class="muted"></span></div>
@@ -152,22 +152,59 @@
           <div class="grid2">
             <div class="panel">
               <h2>本次翻译要求</h2>
-              <label class="lbl">源语言（目标语言为中文，输出用字可在下方选择）</label>
-              <select id="sourceLanguage">
-                <option value="en">英语 English</option>
-                <option value="fr">法语 Français</option>
-                <option value="de">德语 Deutsch</option>
-                <option value="ru">俄语 Русский</option>
-                <option value="ja">日语 日本語</option>
-                <option value="it">意大利语 Italiano</option>
-                <option value="es">西班牙语 Español</option>
-              </select>
+              <label class="lbl">语言对（源语言 ⇄ 目标语言）</label>
+              <div class="lang-pair-bar">
+                <select id="sourceLanguage" class="lang-select">
+                  <option value="auto">自动检测</option>
+                  <option value="zh-Hans">简体中文</option>
+                  <option value="zh-Hant">繁體中文 繁體中文</option>
+                  <option value="zh-TW">繁體中文（台灣） 臺灣正體</option>
+                  <option value="zh-HK">繁體中文（香港） 香港繁體</option>
+                  <option value="en">英语 English</option>
+                  <option value="ja">日语 日本語</option>
+                  <option value="ko">韩语 한국어</option>
+                  <option value="fr">法语 Français</option>
+                  <option value="de">德语 Deutsch</option>
+                  <option value="es">西班牙语 Español</option>
+                  <option value="it">意大利语 Italiano</option>
+                  <option value="ru">俄语 Русский</option>
+                  <option value="custom">自定义代码…</option>
+                </select>
+                <input id="sourceLanguageCustom" type="text" class="lang-custom" placeholder="如 pt-BR" hidden/>
+                <button id="btnSwapLanguages" class="lang-swap-btn" type="button" title="交换源语言与目标语言">⇄</button>
+                <select id="targetLanguage" class="lang-select">
+                  <option value="zh-Hans" selected>简体中文</option>
+                  <option value="zh-Hant">繁體中文 繁體中文</option>
+                  <option value="zh-TW">繁體中文（台灣） 臺灣正體</option>
+                  <option value="zh-HK">繁體中文（香港） 香港繁體</option>
+                  <option value="en">英语 English</option>
+                  <option value="ja">日语 日本語</option>
+                  <option value="ko">韩语 한국어</option>
+                  <option value="fr">法语 Français</option>
+                  <option value="de">德语 Deutsch</option>
+                  <option value="es">西班牙语 Español</option>
+                  <option value="it">意大利语 Italiano</option>
+                  <option value="ru">俄语 Русский</option>
+                  <option value="custom">自定义代码…</option>
+                </select>
+                <input id="targetLanguageCustom" type="text" class="lang-custom" placeholder="如 pt-BR" hidden/>
+              </div>
+              <div id="scriptConvertBar" class="script-convert-bar" hidden>
+                <label class="lbl">字形转换方式</label>
+                <select id="scriptConvertMode">
+                  <option value="auto" selected>智能默认</option>
+                  <option value="llm">AI 语境本地化（字形+地域用词，防机械误替换）</option>
+                  <option value="opencc">本地 OpenCC 0-Token 纯字形（不改用词）</option>
+                </select>
+                <label class="check"><input id="preserveSourceTerms" type="checkbox"/> 保持源文本用词（繁→简默认开启，走 0-Token 纯字形）</label>
+                <p id="scriptConvertHint" class="cap">源语言与目标语言同为中文但字形不同时生效：默认按语境本地化，避免机械替换造成误改。</p>
+              </div>
               <div id="langNotice" class="notice" hidden></div>
               <label class="check"><input id="emotionTone" type="checkbox" checked/> 保留原文感情色彩</label>
               <label class="lbl">非主语言片段处理</label>
               <select id="foreignPolicy">
-                <option value="keep_annotate">外文直接译成中文，首次括注语种与原文（默认）</option>
-                <option value="translate_only">只译成中文，不留原文</option>
+                <option value="keep_annotate">外文直接译成目标语，首次括注语种与原文（默认）</option>
+                <option value="translate_only">只译成目标语，不留原文</option>
                 <option value="off">不启用专门规则</option>
               </select>
               <label class="lbl">输出中文用字</label>
@@ -212,7 +249,7 @@
                 <div><label class="lbl">文风</label><select id="draftStyle">
                   <option value="">不设置</option><option value="literal">严格直译</option><option value="balanced">直译为基准，适度意译</option><option value="popular">通俗性著作</option><option value="popular_science">科普性著作</option></select></div>
                 <div><label class="lbl">句法处理</label><select id="draftSyntax">
-                  <option value="">不设置</option><option value="chinese">中文句法重组</option><option value="source">保留源语序</option></select></div>
+                  <option value="">不设置</option><option value="target_idiomatic">目标语地道语序</option><option value="source_faithful">贴近原文结构</option></select></div>
               </div>
               <div class="row2">
                 <div><label class="lbl">修辞处理</label><select id="draftRhetoric">
@@ -471,7 +508,7 @@
                   <option value="name">人名</option>
                 </select>
                 <input id="feedbackGlossarySource" type="text" placeholder="原文词／人名，例如 proletariat"/>
-                <input id="feedbackGlossaryTarget" type="text" placeholder="统一中文译名，例如 无产阶级"/>
+                <input id="feedbackGlossaryTarget" type="text" placeholder="统一目标语译名，例如 无产阶级"/>
               </div>
               <button id="btnFeedback" class="btn primary wide">生成修订建议</button>
               <div id="revisionOut" class="out"></div>
@@ -697,6 +734,44 @@
         </div>
         <div class="row wrap learn-options">
           <div class="learn-option">
+            <label class="lbl">参考源语言</label>
+            <select id="refSourceLang" style="max-width:200px">
+              <option value="auto" selected>自动检测</option>
+              <option value="zh-Hans">简体中文</option>
+              <option value="zh-Hant">繁體中文</option>
+              <option value="zh-TW">繁體中文（台灣）</option>
+              <option value="zh-HK">繁體中文（香港）</option>
+              <option value="en">英语 English</option>
+              <option value="ja">日语 日本語</option>
+              <option value="ko">韩语 한국어</option>
+              <option value="fr">法语 Français</option>
+              <option value="de">德语 Deutsch</option>
+              <option value="es">西班牙语 Español</option>
+              <option value="it">意大利语 Italiano</option>
+              <option value="ru">俄语 Русский</option>
+            </select>
+          </div>
+          <div class="learn-option">
+            <label class="lbl">参考目标语言</label>
+            <select id="refTargetLang" style="max-width:200px">
+              <option value="auto" selected>自动检测</option>
+              <option value="zh-Hans">简体中文</option>
+              <option value="zh-Hant">繁體中文</option>
+              <option value="zh-TW">繁體中文（台灣）</option>
+              <option value="zh-HK">繁體中文（香港）</option>
+              <option value="en">英语 English</option>
+              <option value="ja">日语 日本語</option>
+              <option value="ko">韩语 한국어</option>
+              <option value="fr">法语 Français</option>
+              <option value="de">德语 Deutsch</option>
+              <option value="es">西班牙语 Español</option>
+              <option value="it">意大利语 Italiano</option>
+              <option value="ru">俄语 Русский</option>
+            </select>
+          </div>
+        </div>
+        <div class="row wrap learn-options">
+          <div class="learn-option">
             <label class="lbl">学习深度</label>
             <select id="learnLevel" style="max-width:240px">
               <option value="quick">快速抽样（8 组配对）</option>
@@ -804,6 +879,26 @@
 
                       <section class="panel">
         <h2>模板编辑器 <span id="tplEditMeta" class="muted"></span></h2>
+        <div class="tpl-filter-bar">
+          <label class="lbl">按目标语筛选</label>
+          <select id="tplTargetFilter" style="max-width:220px">
+            <option value="" selected>全部目标语</option>
+            <option value="__universal__">通用（不限目标语）</option>
+            <option value="zh-Hans">简体中文</option>
+            <option value="zh-Hant">繁體中文</option>
+            <option value="zh-TW">繁體中文（台灣）</option>
+            <option value="zh-HK">繁體中文（香港）</option>
+            <option value="en">英语 English</option>
+            <option value="ja">日语 日本語</option>
+            <option value="ko">韩语 한국어</option>
+            <option value="fr">法语 Français</option>
+            <option value="de">德语 Deutsch</option>
+            <option value="es">西班牙语 Español</option>
+            <option value="it">意大利语 Italiano</option>
+            <option value="ru">俄语 Русский</option>
+          </select>
+          <span class="cap">只影响下方模板列表的显示，不改变模板内容。</span>
+        </div>
         <div class="row wrap">
           <label class="lbl">当前模板</label>
           <select id="studioTemplateSelect" style="max-width:340px"></select>
@@ -859,7 +954,7 @@
               <div><label class="lbl">修辞处理</label><select id="tplRhetoric">
                 <option value="">继承／不设置</option><option value="aware">识别修辞（默认）</option><option value="conservative">识别但保守处理</option><option value="off">不做修辞改写</option></select></div>
               <div><label class="lbl">句法处理</label><select id="tplSyntax">
-                <option value="">继承／不设置</option><option value="chinese">中文句法重组（默认）</option><option value="source">保留源语序</option></select></div>
+                <option value="">继承／不设置</option><option value="target_idiomatic">目标语地道语序（默认）</option><option value="source_faithful">贴近原文结构</option></select></div>
             </div>
             <div class="row2">
               <div><label class="lbl">难译词原词括注</label><select id="tplAnnot">

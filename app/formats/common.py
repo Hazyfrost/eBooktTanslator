@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from .. import languages
 from ..manuscript import Document, Manuscript, Slot, Unit
 
 MARKER_KEY = "et-project"
@@ -163,13 +164,37 @@ def apply_replacements(text: str, replacements: list[tuple[int, int, str]],
     return out
 
 
-def marker_payload(book_id: str, ms: Manuscript, fmt: str) -> dict[str, Any]:
+def _resolve_target_language(book_id: str, ms: Manuscript,
+                             target_language: str | None) -> str:
+    """Resolve target language: arg -> ms -> stored settings -> zh-Hans."""
+    if target_language:
+        return languages.normalize_code(target_language)
+    attr = getattr(ms, "target_language", None)
+    if attr:
+        return languages.normalize_code(attr)
+    try:
+        from .. import store
+        settings = store.load_settings(book_id)
+        stored = getattr(settings, "target_language", None)
+        if stored:
+            return languages.normalize_code(stored)
+    except Exception:
+        pass
+    return "zh-Hans"
+
+
+def marker_payload(book_id: str, ms: Manuscript, fmt: str,
+                   target_language: str | None = None) -> dict[str, Any]:
+    source_language = languages.normalize_code(
+        getattr(ms, "source_language", "en") or "en")
+    resolved_target = _resolve_target_language(book_id, ms, target_language)
     return {
         "book_id": book_id,
         "generator": "ebook-translator/stage1",
         "format": fmt,
         "exported_at": datetime.now().isoformat(timespec="seconds"),
-        "source_language": "en", "target_language": "zh-Hans",
+        "source_language": source_language,
+        "target_language": resolved_target,
         "unit_count": len(ms.all_units()),
     }
 

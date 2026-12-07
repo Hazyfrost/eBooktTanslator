@@ -16,11 +16,14 @@ from typing import Any, Callable
 
 from . import (batch_runner, batching, chinese, config, connections, context, epub_io, facts, footnotes, foreign, formats,
                glossary, languages, images as image_mod, names, outline, parallel, qa,
-               termref, references, rules, skill_recall, speed, store, templates, termbook, usage)
+               termref, references, rules, script_convert, skill_recall, speed, store, templates,
+               termbook, usage)
 try:
     from .core_terms import CORE_TERMS
+    from . import core_terms
 except ImportError:  # packaged mobile builds must still boot if the dict is absent
     CORE_TERMS = {}
+    core_terms = None
 from .llm import (Adapter, LLMCancelled, LLMError, LLMQuotaError, cost_of, get_adapter)
 from .integrity import (
     ContentPolicyError,
@@ -322,7 +325,8 @@ class Pipeline:
                             exclude_ids.add(str(_node["id"]))
                 self._skill_index = skill_recall.build_skill_index(
                     templates.public().get("templates") or [],
-                    exclude_ids=exclude_ids)
+                    exclude_ids=exclude_ids,
+                    target_lang=getattr(self.settings, "target_language", "zh-Hans"))
             except Exception:
                 self._skill_index = None
         template_terms = (templates.glossary_entries(self.template["fields"])
@@ -474,6 +478,26 @@ class Pipeline:
     def _clamp_concurrency(value: Any) -> int:
         return max(1, min(8, int(value or DEFAULT_CONCURRENCY)))
 
+    def _script_convert_plan(self) -> script_convert.ScriptConvertPlan:
+        """Contract v1 §1.5: resolve the Chinese script-conversion plan once."""
+        cached = getattr(self, "_script_plan_cache", None)
+        if cached is not None:
+            return cached
+        source = str(getattr(self.settings, "source_language", "") or "")
+        if source.strip().lower() in ("", "auto"):
+            source = str(getattr(self.ms, "source_language", "") or "en")
+        try:
+            plan = script_convert.resolve_plan(
+                source,
+                str(getattr(self.settings, "target_language", "zh-Hans") or "zh-Hans"),
+                script_convert_mode=str(getattr(self.settings, "script_convert_mode", "auto") or "auto"),
+                preserve_source_terms=getattr(self.settings, "preserve_source_terms", None),
+            )
+        except Exception:
+            plan = script_convert.resolve_plan("en", "zh-Hans")
+        self._script_plan_cache = plan
+        return plan
+
     SPEED_LEVELS = {
         "precise": "精确",
         "balanced": "均衡",
@@ -524,6 +548,13 @@ class Pipeline:
     def _system_text(self) -> str:
         """One cached system prompt per run, with a compact glossary."""
         if self._system_text_cache is None:
+            plan = self._script_convert_plan()
+            if plan.active and plan.engine == "llm":
+                self._system_text_cache = script_convert.build_system_prompt(
+                    plan,
+                    custom_instructions=str(getattr(self.settings, "custom_instructions", "") or ""),
+                    ui_language=str(getattr(self.settings, "ui_language", "zh-Hans") or "zh-Hans"))
+                return self._system_text_cache
             self._system_text_cache = rules.system_prompt(
                 self.settings, glossary.compact_for_prompt(self.items),
                 templates.prompt_text(self.template),
@@ -660,6 +691,19 @@ class Pipeline:
         and recall references from the user message (anti history-poisoning).
         """
         t0 = time.monotonic()
+        plan = self._script_convert_plan()
+        if plan.active and plan.engine == "opencc":
+            # 0-Token local pure-script conversion (never s2twp/tw2sp).
+            converted = script_convert.convert_text_opencc(unit.source_marked(), plan)
+            if not rules.validate_markers(unit, converted):
+                converted, _rec = _recover_markers(unit, converted)
+            if not rules.validate_markers(unit, converted):
+                raise LLMError(f"unit {unit.unit_id}: OpenCC conversion broke markers")
+            return {"caption": (unit.kind == "caption"
+                                and self.settings.image_policy == "keep_images_and_captions"),
+                    "local_script_convert": True, "text": converted,
+                    "result": None, "results": [], "t0": t0,
+                    "recall_hit": False, "samples_shown": False}
         # Explicit user choice: captions stay untouched, but still count as
         # processed so the QA report never reports a silent omission.
         if unit.kind == "caption" and self.settings.image_policy == "keep_images_and_captions":
@@ -713,11 +757,21 @@ class Pipeline:
                 bundle["skill_hints"] = skill_recall.format_recall_block(hit)
                 _names = [str(s.get("name") or s.get("id") or "") for s in (hit.get("skills") or [])]
                 self._log(f"skill recall: {unit.unit_id} <- {', '.join(n for n in _names if n) or 'hit'}")
-        user = rules.user_prompt(unit, bundle, self.settings, self.ms.title,
-                                 self.ms.annotated_names,
-                                 self.style_ctx if show_samples else None,
-                                 name_hints=self.name_hints.get(unit.unit_id, ""))
-        if extra_instruction:
+        if plan.active and plan.engine == "llm":
+            prev_source = ""
+            try:
+                prev_source = str(getattr(unit, "prev_source", "") or "")
+            except Exception:
+                prev_source = ""
+            user = script_convert.build_user_prompt(
+                unit.source_marked(), plan,
+                prev_source=prev_source, extra_instruction=extra_instruction)
+        else:
+            user = rules.user_prompt(unit, bundle, self.settings, self.ms.title,
+                                     self.ms.annotated_names,
+                                     self.style_ctx if show_samples else None,
+                                     name_hints=self.name_hints.get(unit.unit_id, ""))
+        if extra_instruction and not (plan.active and plan.engine == "llm"):
             user += f"\n\n【用户对本次译文的修改意见】{extra_instruction}\n请据此重译本单元，其余规则不变。"
 
         text = ""
@@ -800,7 +854,8 @@ class Pipeline:
         # bracket residue, a whole source-language block copied into the
         # translation, and square brackets lost or rewritten. Two targeted
         # corrective passes, each only adopted when markers stay intact.
-        if not extra_instruction and getattr(self.adapter, "name", "mock") != "mock":
+        if (not extra_instruction and not (plan.active and plan.engine == "llm")
+                and getattr(self.adapter, "name", "mock") != "mock"):
             lang = self.ms.source_language
             pl = languages.profile(lang)["prompt_label"]
             allowed = self._allowed_latin(unit)
@@ -848,6 +903,19 @@ class Pipeline:
         results: list[Any] = payload["results"]
         result = payload["result"]
         text = str(payload["text"])
+        plan = self._script_convert_plan()
+        if payload.get("local_script_convert"):
+            # 0-Token OpenCC path: no LLM accounting, no legacy chinese.convert.
+            if not rules.validate_markers(unit, text):
+                text, _rec = _recover_markers(unit, text)
+            if not rules.validate_markers(unit, text):
+                raise LLMError(f"unit {unit.unit_id}: OpenCC conversion broke markers")
+            unit.translation = text
+            unit.status = "locked" if payload.get("caption") else "translated"
+            unit.terms_used = []
+            self.speed.add_unit(unit.unit_id, time.monotonic() - t0, 0.0,
+                                len(unit.source_plain()))
+            return text
         if payload.get("caption"):
             text = chinese.convert(
                 text, str(getattr(self.settings, "chinese_variant", "none")))
@@ -870,14 +938,18 @@ class Pipeline:
         )
         foreign_policy = str(getattr(self.settings, "foreign_language_policy",
                                       "keep_annotate"))
-        text = foreign.apply_terms(
-            unit.source_plain(), text, self.foreign_annotated, foreign_policy)
-        text = foreign.apply_frequent(
-            text, self.frequent_foreign, self.frequent_foreign_annotated,
-            annotate=(foreign_policy == "keep_annotate"))
+        if not plan.active:
+            text = foreign.apply_terms(
+                unit.source_plain(), text, self.foreign_annotated, foreign_policy)
+            text = foreign.apply_frequent(
+                text, self.frequent_foreign, self.frequent_foreign_annotated,
+                annotate=(foreign_policy == "keep_annotate"))
         text = self._apply_locked_glossary(unit, text)
-        text = chinese.convert(
-            text, str(getattr(self.settings, "chinese_variant", "none")))
+        if not plan.active:
+            # Context-aware localization must never be overwritten by blind
+            # s2twp/tw2sp legacy conversion.
+            text = chinese.convert(
+                text, str(getattr(self.settings, "chinese_variant", "none")))
         if not rules.validate_markers(unit, text):
             raise LLMError(f"unit {unit.unit_id}: annotation cleanup broke markers")
         # Strip thinking tags and validate integrity BEFORE persisting.
@@ -1279,7 +1351,7 @@ class Pipeline:
             out = pattern.sub(target, out)
         # A small built-in dictionary covers common political/historical terms
         # that otherwise survive verbatim even when a glossary entry is absent.
-        for source, target in CORE_TERMS.items():
+        for source, target in core_terms.terms_for_pair(getattr(self.settings, "source_language", "en"), getattr(self.settings, "target_language", "zh-Hans")).items():
             if not source or target in out:
                 continue
             if not re.search(r"(?<![\w])" + re.escape(source) + r"(?![\w])",
@@ -1436,10 +1508,13 @@ class Pipeline:
         # packing are whole-book optimisations and are reported as such.
         self._concurrency_effective = 1
         self.adapter.notice = self._collect_notice
+        plan = self._script_convert_plan()
+        script_only = bool(plan.active)
         self.normalize_blank_units()
-        self.prepare_frequent_foreign()
-        self.backfill_foreign_terms()
-        self.ensure_termbook(lambda msg: progress({"message": msg}) if progress else None)
+        if not script_only:
+            self.prepare_frequent_foreign()
+            self.backfill_foreign_terms()
+            self.ensure_termbook(lambda msg: progress({"message": msg}) if progress else None)
         units = [u for u in self.ms.all_units() if u.doc_id != "@opf"]
         if doc_id:
             units = [u for u in units if u.doc_id == doc_id]
@@ -1451,7 +1526,8 @@ class Pipeline:
         if progress:
             progress({"done": 0, "total": len(targets),
                       "message": f"试译准备：本章共 {len(pending)} 个待译单元，本次取 {len(targets)} 段"})
-        self._prepare_names(targets, progress)
+        if not script_only:
+            self._prepare_names(targets, progress)
         out = []
         for i, u in enumerate(targets):
             try:
@@ -1645,7 +1721,9 @@ class Pipeline:
         tick({"stage": "预处理统计", "preprocess_stats": p_stats,
               "preprocess_log": p_log, "message": p_log})
 
-        if targets:
+        script_plan = self._script_convert_plan()
+        script_only = bool(script_plan.active)
+        if targets and not script_only:
             self.prepare_frequent_foreign(tick)
             foreign_changed = self.backfill_foreign_terms()
             if foreign_changed:
@@ -1675,6 +1753,10 @@ class Pipeline:
             # Warm cached system prompt and outline before concurrent dispatch.
             self._system_text()
             self._outline()
+        elif targets:
+            tick({"stage": "字形转换", "model_role": "local",
+                  "message": f"中文字形转换模式（{script_plan.engine}）：跳过书级准备，"
+                             f"共 {len(targets)} 个单元"})
         packed = sum(1 for g in groups if g["kind"] == "batch")
         tick({"stage": "翻译正文", "model_role": "model",
               "message": f"开始翻译，共 {len(targets)} 个单元／{len(groups)} 个请求组"
@@ -1825,7 +1907,8 @@ class Pipeline:
             return stop, base + len(res["payloads"]) + len(failed_units)
 
         dyn_max_segs = (batching.HARD_MAX_SEGS
-                        if getattr(self.settings, "pack_short_units", True)
+                        if (getattr(self.settings, "pack_short_units", True)
+                            and not script_only)
                         else 1)
         controller = batch_runner.DynamicBatchController(
             targets,

@@ -36,11 +36,13 @@ FIELD_KEYS = (
     "style", "syntax_mode", "rhetoric", "annotation_per_paragraph",
     "annotate_person_names", "custom_instructions", "points_per_chapter",
     "key_sentence_ratio", "recall_sensitivity", "glossary",
-    "learned_profile",
+    "learned_profile", "source_lang", "target_lang",
 )
 BOOL_KEYS = ("annotation_per_paragraph", "annotate_person_names")
 STYLE_KEYS = ("", "literal", "balanced", "popular", "popular_science")
-SYNTAX_KEYS = ("", "chinese", "source")
+# ``""`` = universal (any language pair). ``target_idiomatic`` / ``source_faithful``
+# are the language-agnostic names; ``chinese`` / ``source`` stay as legacy aliases.
+SYNTAX_KEYS = ("", "target_idiomatic", "source_faithful", "chinese", "source")
 RHETORIC_KEYS = ("", "aware", "conservative", "off")
 KIND_LABELS = {
     "general": "通用", "discipline": "学科", "author": "人物",
@@ -95,7 +97,7 @@ BUILTINS: tuple[dict[str, Any], ...] = (
             "style": "popular",
             "rhetoric": "aware",
             "custom_instructions": (
-                "比喻、谚语与幽默先判断修辞功能再翻译，中文没有现成说法时保留原意象，不硬套成语；"
+                "比喻、谚语与幽默先判断修辞功能再翻译，目标语没有现成说法时保留原意象，不硬套目标语成语；"
                 "不加入网络用语或本土典故，不替作者补充解释。"
             ),
         },
@@ -678,8 +680,33 @@ def _merge_v3_profiles(source: dict[str, Any], target: dict[str, Any],
     return template_learner.clean_v3_profile(profile) or profile
 
 
-def merge_templates(source_id: str, target_id: str) -> dict[str, Any]:
-    """Merge template A's content into template B; both remain in the library."""
+def _is_chinese_variant(lang: str) -> bool:
+    """``zh`` / ``zh-Hans`` / ``zh-Hant`` / ``zh_CN`` ... all count as Chinese."""
+    return str(lang or "").strip().lower().replace("_", "-").split("-")[0] == "zh"
+
+
+def _pair_is_en_to_zh(source_lang: str, target_lang: str) -> bool:
+    """True when the EN->ZH glossary of ``tpl-physics`` is actually usable.
+
+    ``source_lang`` empty means "unknown/universal", so we fall back to the
+    target side: any Chinese variant target is treated as EN->ZH.
+    """
+    src = str(source_lang or "").strip().lower().replace("_", "-")
+    dst = str(target_lang or "").strip().lower().replace("_", "-")
+    if src:
+        return src.split("-")[0] == "en" and _is_chinese_variant(dst)
+    return _is_chinese_variant(dst)
+
+
+def merge_templates(source_id: str, target_id: str,
+                    source_lang: str = "", target_lang: str = "zh-Hans") -> dict[str, Any]:
+    """Merge template A's content into template B; both remain in the library.
+
+    ``source_lang`` / ``target_lang`` describe the language pair the merge is
+    for. They only gate language-specific payloads (currently the EN->ZH
+    glossary baked into ``tpl-physics``) so English->Chinese physics terms
+    never leak into ``zh->en`` or ``fr->de`` merges.
+    """
     source_id, target_id = str(source_id or ""), str(target_id or "")
     if not source_id or not target_id:
         raise ValueError("请选择源模板和要合并到的模板")
@@ -708,17 +735,40 @@ def merge_templates(source_id: str, target_id: str) -> dict[str, Any]:
             target_lines += ["", header] + additions
     merged["custom_instructions"] = ("\n".join(target_lines)).strip()[:2000]
 
+    # Language gate: the built-in physics template ships an EN->ZH glossary.
+    # Only carry it when the merge really targets EN->ZH, otherwise English
+    # physics terms would leak into zh->en / fr->de templates.
+    en_to_zh = _pair_is_en_to_zh(source_lang, target_lang)
+
+    def _glossary_ok(tid: str, fields: dict[str, Any]) -> bool:
+        if en_to_zh:
+            return True
+        if str(tid or "") == "tpl-physics":
+            return False
+        # Cards that declare their own pair are honoured; undeclared ones pass.
+        card_src = str(fields.get("source_lang") or "").strip().lower()
+        card_dst = str(fields.get("target_lang") or "").strip().lower()
+        if card_src or card_dst:
+            return (card_src.split("-")[0] == str(source_lang or "").strip().lower().split("-")[0]
+                    and card_dst.split("-")[0] == str(target_lang or "").strip().lower().split("-")[0])
+        return True
+
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for row in list(tf.get("glossary") or []) + list(sf.get("glossary") or []):
-        if not isinstance(row, dict):
+    for tid, fields in ((target_id, tf), (source_id, sf)):
+        if not _glossary_ok(tid, fields):
             continue
-        key = str(row.get("source", "")).strip().lower()
-        if key and key not in seen:
-            seen.add(key)
-            rows.append(dict(row))
+        for row in list(fields.get("glossary") or []):
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("source", "")).strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                rows.append(dict(row))
     if rows:
         merged["glossary"] = rows[:60]
+    elif not en_to_zh:
+        merged.pop("glossary", None)
 
     sp = sf.get("learned_profile") if isinstance(sf.get("learned_profile"), dict) else {}
     tp = tf.get("learned_profile") if isinstance(tf.get("learned_profile"), dict) else {}
@@ -1009,7 +1059,9 @@ def prompt_text(tpl: dict[str, Any] | None) -> str:
         labels = {"aware": "识别修辞", "conservative": "修辞保守", "off": "不做修辞改写"}
         extras.append("修辞=" + labels.get(f["rhetoric"], str(f["rhetoric"])))
     if f.get("syntax_mode"):
-        labels = {"chinese": "中文句法重组", "source": "保留源语序"}
+        labels = {"target_idiomatic": "目标语地道语序",
+                  "source_faithful": "贴近原文结构",
+                  "chinese": "中文句法重组", "source": "保留源语序"}
         extras.append("句法=" + labels.get(f["syntax_mode"], str(f["syntax_mode"])))
     if "annotation_per_paragraph" in f:
         extras.append("原词括注=" + ("开" if f["annotation_per_paragraph"] else "关"))

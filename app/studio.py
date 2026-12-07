@@ -22,8 +22,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import (alignment_cache, config, formats, local_review, model_cache, parallel,
-               references, sampling, store, template_learner, templates, usage, voice)
+from . import (alignment_cache, config, core_terms, formats, languages, local_review,
+               model_cache, parallel, references, sampling, store, template_learner,
+               templates, usage, voice)
 from .manuscript import save_json
 
 SESSIONS_DIR = config.DATA_DIR / "template_sessions"
@@ -156,30 +157,56 @@ def _chars(text: Any) -> int:
     return len(re.sub(r"\s+", "", str(text or "")))
 
 
-def _sentences(text: Any) -> int:
+def _sentence_end_re(target_lang: str = "zh-Hans") -> str:
+    """Sentence terminator pattern for the target language (Contract v4 §4.4)."""
+    try:
+        pattern = str(languages.target_profile(target_lang or "zh-Hans")
+                      .get("sentence_end_re") or "")
+    except Exception:
+        pattern = ""
+    return pattern or r"[。！？；…]+"
+
+
+def _sentences(text: Any, target_lang: str = "zh-Hans") -> int:
     raw = str(text or "").strip()
     if not raw:
         return 0
-    count = len(re.findall(r"[。！？!?；;]+", raw))
-    if not re.search(r"[。！？!?；;]\s*$", raw):
+    pattern = _sentence_end_re(target_lang)
+    count = len(re.findall(pattern, raw))
+    if not re.search(pattern + r"\s*$", raw):
         count += 1
     return max(1, count)
 
 
-def _sample_signals(samples: list[dict[str, Any]]) -> dict[str, Any]:
-    """Measurable stylometric signals used both by the prompt and the fallback."""
+def _sample_signals(samples: list[dict[str, Any]],
+                    target_lang: str = "zh-Hans") -> dict[str, Any]:
+    """Measurable stylometric signals used both by the prompt and the fallback.
+
+    Contract v4 §4.4: punctuation probes cover both CJK and non-CJK targets, and
+    ``latin_pairs`` is only meaningful when the target script is not Latin.
+    """
     n = len(samples)
     if not n:
         return {}
     src_chars = sum(_chars(s.get("source")) for s in samples)
     tgt_chars = sum(_chars(s.get("target")) for s in samples)
     src_sent = sum(_sentences(s.get("source")) for s in samples)
-    tgt_sent = sum(_sentences(s.get("target")) for s in samples)
+    tgt_sent = sum(_sentences(s.get("target"), target_lang) for s in samples)
     target = "".join(str(s.get("target") or "") for s in samples)
-    dash_pairs = sum(1 for s in samples if "—" in str(s.get("target") or ""))
+    try:
+        script_class = str(languages.target_profile(target_lang or "zh-Hans")
+                           .get("script_class") or "")
+    except Exception:
+        script_class = ""
+    count_latin = script_class != "latin"
+    dash_pairs = sum(1 for s in samples
+                     if re.search(r"—|——|--", str(s.get("target") or "")))
     paren_pairs = sum(1 for s in samples if re.search(r"[（(]", str(s.get("target") or "")))
-    latin_pairs = sum(1 for s in samples if re.search(r"[A-Za-z]{2,}", str(s.get("target") or "")))
-    quote_pairs = sum(1 for s in samples if re.search(r"[“”「」『』]", str(s.get("target") or "")))
+    latin_pairs = (sum(1 for s in samples
+                       if re.search(r"[A-Za-z]{2,}", str(s.get("target") or "")))
+                   if count_latin else 0)
+    quote_pairs = sum(1 for s in samples
+                      if re.search(r"[“”「」『』\"']", str(s.get("target") or "")))
     def per100(ch: str) -> float:
         return round(target.count(ch) / max(1, tgt_chars) * 100, 2)
     return {
@@ -192,10 +219,11 @@ def _sample_signals(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_target_paragraph_chars": round(tgt_chars / n, 1),
         "avg_target_paragraph_sentences": round(tgt_sent / n, 1),
         "avg_target_sentence_chars": round(tgt_chars / max(1, tgt_sent), 1),
-        "comma_per_100": per100("，"),
-        "semicolon_per_100": per100("；") + per100("："),
-        "dash_per_100": per100("—"),
-        "semicolon_pairs": sum(1 for s in samples if re.search(r"[；：]", str(s.get("target") or ""))),
+        "comma_per_100": round(per100("，") + per100(","), 2),
+        "semicolon_per_100": round(per100("；") + per100("：") + per100(";") + per100(":"), 2),
+        "dash_per_100": round(per100("—") + per100("--"), 2),
+        "semicolon_pairs": sum(1 for s in samples
+                               if re.search(r"[；：;:]", str(s.get("target") or ""))),
         "dash_pairs": dash_pairs, "paren_pairs": paren_pairs,
         "latin_pairs": latin_pairs, "quote_pairs": quote_pairs,
     }
@@ -290,7 +318,8 @@ def _sanitize_profile(payload: Any, samples: list[dict[str, Any]]) -> dict[str, 
             "avoid": clean(data.get("avoid"), 4), "terms": terms}
 
 
-def _pair_terms(pairs: list[dict[str, Any]]) -> list[dict[str, str]]:
+def _pair_terms(pairs: list[dict[str, Any]], source_lang: str = "en",
+                target_lang: str = "zh-Hans") -> list[dict[str, str]]:
     """Conservative common terms from aligned pairs when the model gives none.
 
     Only terms already in the core bilingual list are proposed, and each must
@@ -300,12 +329,17 @@ def _pair_terms(pairs: list[dict[str, Any]]) -> list[dict[str, str]]:
     """
     if not pairs:
         return []
-    from .core_terms import CORE_TERMS
+    try:
+        builtin = core_terms.terms_for_pair(source_lang or "en", target_lang or "zh-Hans")
+    except Exception:
+        builtin = {}
+    if not builtin:
+        return []
 
     need = 1 if len(pairs) <= 4 else 2
     out: list[dict[str, str]] = []
     seen: set[str] = set()
-    for source, target in CORE_TERMS.items():
+    for source, target in builtin.items():
         key = str(source).strip().lower()
         if not key or key in seen:
             continue
@@ -483,10 +517,41 @@ def _craft_method_lines(profile: dict[str, Any]) -> list[str]:
     return lines[:MAX_METHOD]
 
 
+def _pair_languages(samples: list[dict[str, Any]], source_lang: str = "",
+                    target_lang: str = "") -> tuple[str, str]:
+    """Resolve the (source, target) pair, auto-detecting empty sides."""
+    src = str(source_lang or "").strip()
+    tgt = str(target_lang or "").strip()
+    if not src:
+        probe = "\n".join(str(s.get("source") or "") for s in samples or [])[:20000]
+        try:
+            src = str(languages.detect(probe).get("suggested") or "") if probe.strip() else ""
+        except Exception:
+            src = ""
+        src = src or "en"
+    if not tgt:
+        probe = "\n".join(str(s.get("target") or "") for s in samples or [])[:20000]
+        try:
+            tgt = str(languages.detect(probe).get("suggested") or "") if probe.strip() else ""
+        except Exception:
+            tgt = ""
+        tgt = tgt or "zh-Hans"
+    try:
+        src = languages.normalize_code(src)
+    except Exception:
+        pass
+    try:
+        tgt = languages.normalize_code(tgt)
+    except Exception:
+        pass
+    return src, tgt
+
+
 def learn(samples: list[dict[str, Any]], differences: list[dict[str, Any]],
           adapter: Any = None, level: str = "standard",
           local_context: Any = "", instruction: str = "",
-          reference_template_id: str = "") -> dict[str, Any]:
+          reference_template_id: str = "",
+          source_lang: str = "", target_lang: str = "") -> dict[str, Any]:
     """Learn a ``learned-template/v3`` profile at quick / standard / deep depth.
 
     All extraction, chunking, cross-chunk synthesis, evidence grounding and
@@ -495,16 +560,18 @@ def learn(samples: list[dict[str, Any]], differences: list[dict[str, Any]],
     context) and derives readable ``method`` lines for the legacy UI list.
     """
     level = _normalize_level(level)
+    source_lang, target_lang = _pair_languages(samples, source_lang, target_lang)
     base_context = (local_review.context(local_context)
                     if isinstance(local_context, dict)
                     else str(local_context or ""))
     focus = str(instruction or "").strip()[:1600]
     reference = _reference_template_context(reference_template_id)
-    signals = _sample_signals(samples)
+    signals = _sample_signals(samples, target_lang)
     got = template_learner.learn_v3(
         samples, differences, adapter, level=level, signals=signals,
         focus=focus, reference=reference, local_context=base_context,
-        cancel_probe=cancel_requested, cache_mod=model_cache)
+        cancel_probe=cancel_requested, cache_mod=model_cache,
+        source_lang=source_lang, target_lang=target_lang)
     profile = got.get("profile") if isinstance(got.get("profile"), dict) else {}
     profile = template_learner.clean_v3_profile(profile) or {
         "schema": "learned-template/v3", "genre": "", "scope": focus[:200],
@@ -514,6 +581,8 @@ def learn(samples: list[dict[str, Any]], differences: list[dict[str, Any]],
         "provenance": {"level": level, "samples": len(samples)},
     }
     profile["signals"] = signals
+    profile["source_lang"] = source_lang
+    profile["target_lang"] = target_lang
     profile["scope"] = profile.get("scope") or focus[:200]
     profile["method"] = _craft_method_lines(profile)
     return {"profile": profile,
@@ -564,7 +633,8 @@ def _glossary_from_pairs(pairs: list[dict[str, Any]],
 def _run_one(reference_path: Path, original_path: Path | None = None,
              book_id: str = "", adapter: Any = None, name: str = "",
              reference_id: str = "", level: str = "standard",
-             instruction: str = "", reference_template_id: str = "") -> dict[str, Any]:
+             instruction: str = "", reference_template_id: str = "",
+             source_lang: str = "", target_lang: str = "") -> dict[str, Any]:
     """One Chinese edition + one original -> a session-shaped result."""
     if cancel_requested():
         raise parallel.CancelledError("用户取消了学习")
@@ -587,8 +657,17 @@ def _run_one(reference_path: Path, original_path: Path | None = None,
     if book_id:
         terms = parallel.term_dictionary(book_id, ms)
     source_text = "\n".join(u.source_plain() for u in ms.all_units())
+    source_lang = str(source_lang or getattr(ms, "source_language", "") or "").strip()
+    target_lang = str(target_lang or "").strip()
+    if not source_lang or not target_lang:
+        detected_src, detected_tgt = _pair_languages(
+            [{"source": source_text[:20000], "target": "\n".join(paras)[:20000]}],
+            source_lang, target_lang)
+        source_lang = source_lang or detected_src
+        target_lang = target_lang or detected_tgt
     pair_limit = MAX_DEEP_PAIRS if level == "deep" else MAX_PAIRS
-    cache_key = alignment_cache.key("\n".join(paras), source_text, terms, pair_limit)
+    cache_key = alignment_cache.key("\n".join(paras), source_text, terms, pair_limit,
+                                    source_lang, target_lang)
     cached = alignment_cache.get(cache_key)
     if cached is not None:
         result = cached
@@ -601,10 +680,12 @@ def _run_one(reference_path: Path, original_path: Path | None = None,
 
     # Whose voice is each side? Translator prefaces and publisher matter must
     # never teach the author's style.
-    unit_voice = voice.classify_units(ms.all_units(), getattr(ms, "source_language", "en"))
-    voice.refine(adapter, list(unit_voice.values()), getattr(ms, "source_language", "en"))
-    para_voice = voice.classify_paragraphs(paras, "zh")
-    voice.refine(adapter, para_voice, "zh")
+    unit_voice = voice.classify_units(ms.all_units(), source_lang or "en")
+    voice.refine(adapter, list(unit_voice.values()), source_lang or "en")
+    voice_lang = ("zh" if languages.is_chinese_variant(target_lang)
+                  else languages.normalize_code(target_lang))
+    para_voice = voice.classify_paragraphs(paras, voice_lang)
+    voice.refine(adapter, para_voice, voice_lang)
     kept: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
     for pair in result["pairs"]:
@@ -668,7 +749,8 @@ def _run_one(reference_path: Path, original_path: Path | None = None,
                         "skipped": "未开启自动本地预检；可手动点「本地复核」。"}
     learned = learn(samples, result["differences"], adapter, level=level,
                     local_context=local_report, instruction=instruction,
-                    reference_template_id=reference_template_id)
+                    reference_template_id=reference_template_id,
+                    source_lang=source_lang, target_lang=target_lang)
     profile = learned["profile"]
     if local_report.get("enabled"):
         if float(local_report.get("elapsed") or 0) > 25:
@@ -678,7 +760,8 @@ def _run_one(reference_path: Path, original_path: Path | None = None,
             }
         else:
             local_report["postcheck"] = local_review.postcheck(
-                profile, samples, profile.get("signals") or _sample_signals(samples))
+                profile, samples,
+                profile.get("signals") or _sample_signals(samples, target_lang))
     proposed_terms = list(profile.get("terms") or [])
     seen_local_terms = {str(x.get("source", "")).strip().lower() for x in proposed_terms
                         if isinstance(x, dict)}
@@ -690,7 +773,8 @@ def _run_one(reference_path: Path, original_path: Path | None = None,
     if not proposed_terms:
         proposed_terms = [
             {"source": source, "target": target} for source, target in terms.items()]
-    glossary = _glossary_from_pairs(kept, proposed_terms or _pair_terms(kept))
+    glossary = _glossary_from_pairs(
+        kept, proposed_terms or _pair_terms(kept, source_lang, target_lang))
     counts: dict[str, int] = {}
     for row in list(unit_voice.values()) + para_voice:
         counts[row["voice"]] = counts.get(row["voice"], 0) + 1
@@ -718,7 +802,9 @@ def _run_one(reference_path: Path, original_path: Path | None = None,
                    "paragraphs": len(all_paras),
                    "sampled_paragraphs": len(paras)},
         "stats": stats,
-        "signals": profile.get("signals") or _sample_signals(samples),
+        "signals": profile.get("signals") or _sample_signals(samples, target_lang),
+        "source_lang": source_lang,
+        "target_lang": target_lang,
         "differences": result["differences"],
         "samples": samples,
         "pairs_total": int(result.get("total_pairs", len(kept))),
@@ -890,7 +976,8 @@ def _merge_quality_warning(books: list[dict[str, Any]]) -> str:
 def analyze_many(items: list[dict[str, Any]], adapter: Any = None,
                  name: str = "", level: str = "standard",
                  instruction: str = "",
-                 reference_template_id: str = "") -> dict[str, Any]:
+                 reference_template_id: str = "",
+                 source_lang: str = "", target_lang: str = "") -> dict[str, Any]:
     """Batch: several (original, Chinese edition) pairs -> one category template."""
     books: list[dict[str, Any]] = []
     voice_totals: dict[str, int] = {}
@@ -903,7 +990,8 @@ def analyze_many(items: list[dict[str, Any]], adapter: Any = None,
                            book_id=item.get("book_id", ""),
                            adapter=adapter, name=item.get("name", ""),
                            level=level, instruction=instruction,
-                           reference_template_id=reference_template_id)
+                           reference_template_id=reference_template_id,
+                           source_lang=source_lang, target_lang=target_lang)
         except (ValueError, OSError) as exc:
             books.append({"name": item.get("name", ""), "error": str(exc)[:200]})
             continue
@@ -926,6 +1014,8 @@ def analyze_many(items: list[dict[str, Any]], adapter: Any = None,
             "reference_id": (one.get("origin") or {}).get("reference_id", ""),
             "source_books": item.get("source_books") or [],
             "learned_by": one.get("learned_by", ""),
+            "source_lang": one.get("source_lang", ""),
+            "target_lang": one.get("target_lang", ""),
         })
         for key, value in (one.get("voice_stats") or {}).items():
             voice_totals[key] = voice_totals.get(key, 0) + int(value)
@@ -994,6 +1084,8 @@ def analyze_many(items: list[dict[str, Any]], adapter: Any = None,
         "learned_by": ("model" if adapter is not None else "local") + "·batch",
         "voice_stats": voice_totals,
         "excluded": excluded_all,
+        "source_lang": next((b.get("source_lang") for b in ok if b.get("source_lang")), ""),
+        "target_lang": next((b.get("target_lang") for b in ok if b.get("target_lang")), ""),
     }
     save(session)
     return public(session)
@@ -1178,7 +1270,8 @@ def estimate_groups(groups: list[dict[str, Any]], use_model: bool = True,
 def _reference_only_session(paths: list[Path], name: str,
                             adapter: Any = None, use_model: bool = False,
                             instruction: str = "",
-                            reference_template_id: str = "") -> dict[str, Any]:
+                            reference_template_id: str = "",
+                            target_lang: str = "") -> dict[str, Any]:
     """Chinese-only edition(s): learn style, not a bilingual alignment."""
     methods: list[str] = []
     avoids: list[str] = []
@@ -1192,14 +1285,16 @@ def _reference_only_session(paths: list[Path], name: str,
     paragraphs = 0
     for path in paths:
         try:
-            uploaded = references.upload(path.name, path.read_bytes())
+            uploaded = references.upload(path.name, path.read_bytes(),
+                                         target_lang=target_lang or "zh-Hans")
             rid = str(uploaded.get("id") or "")
             if rid:
                 references.learn(rid, adapter=adapter,
                                  use_model=bool(use_model and adapter is not None),
                                  instruction=instruction,
                                  reference_context=_reference_template_context(
-                                     reference_template_id))
+                                     reference_template_id),
+                                 target_lang=target_lang or "zh-Hans")
                 rec = next((x for x in references.load().get("items", [])
                             if isinstance(x, dict) and x.get("id") == rid), {})
             else:
@@ -1801,7 +1896,7 @@ def fields(session: dict[str, Any]) -> dict[str, Any]:
         lines.append("§SCOPE: 适用范围=" + scope[:160])
     else:
         lines.append("§SCOPE: 适用范围=通用")
-    lines.append("§SYNTAX: chinese")
+    lines.append("§SYNTAX: target_idiomatic")
     rules = [str(x).strip() for x in (session.get("method") or []) if str(x).strip()]
     if rules:
         lines.append(f"§METHOD: {len(rules)} 条可检验方法（含样本统计与操作规则）")
@@ -1844,7 +1939,7 @@ def fields(session: dict[str, Any]) -> dict[str, Any]:
         "custom_instructions": "\n".join(lines)[:1800],
         "glossary": [{"source": r.get("source", ""), "target": r.get("target", ""),
                       "forbidden": []} for r in terms][:40],
-        "syntax_mode": "chinese",
+        "syntax_mode": "target_idiomatic",
         "learned_profile": structured_profile(session),
     }
 

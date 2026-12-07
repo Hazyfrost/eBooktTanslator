@@ -5,6 +5,7 @@ dictionary set without an extra runtime dependency.
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 MODES: dict[str, dict[str, str]] = {
@@ -15,7 +16,15 @@ MODES: dict[str, dict[str, str]] = {
     "t2s": {"label": "简体中文（从繁体字形转换）", "config": "t2s"},
     "tw2sp": {"label": "简体中文（台湾用词习惯）", "config": "tw2sp"},
     "hk2s": {"label": "简体中文（香港用词习惯）", "config": "hk2s"},
+    # Pure-script modes (no regional wording substitution).
+    "s2tw": {"label": "繁體中文（台灣字形・不改用詞）", "config": "s2tw"},
+    "tw2s": {"label": "简体中文（台湾字形・保留原用词）", "config": "tw2s"},
+    "t2tw": {"label": "繁體中文（通用繁轉台灣字形）", "config": "t2tw"},
+    "t2hk": {"label": "繁體中文（通用繁轉香港字形）", "config": "t2hk"},
 }
+
+# Inline placeholder tokens that must survive conversion byte-identically.
+_MARKER_RE = re.compile(r"⟦[^⟦⟧]*⟧|⟪[^⟪⟫]*⟫")
 
 _cache: dict[str, Any] = {}
 
@@ -50,6 +59,38 @@ def convert(text: str, mode: str) -> str:
         return str(engine.convert(value))
     except Exception:
         return value
+
+
+def convert_preserving_markers(text: str, mode: str) -> str:
+    """Convert text segments while keeping inline placeholder tokens intact.
+
+    Tokens matching ``⟦...⟧`` or ``⟪...⟫`` are extracted before conversion and
+    restored afterwards, so they remain 100% byte-identical.
+    """
+    value = str(text or "")
+    if not value:
+        return value
+    engine = converter(mode)
+    if engine is None:
+        return value
+
+    markers: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        markers.append(match.group(0))
+        return f"\x00{len(markers) - 1}\x00"
+
+    stashed = _MARKER_RE.sub(_stash, value)
+    try:
+        converted = str(engine.convert(stashed))
+    except Exception:
+        return value
+
+    def _restore(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        return markers[idx] if 0 <= idx < len(markers) else match.group(0)
+
+    return re.sub(r"\x00(\d+)\x00", _restore, converted)
 
 
 def convert_units(ms: Any, mode: str) -> int:

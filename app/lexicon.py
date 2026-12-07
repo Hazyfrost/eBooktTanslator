@@ -38,6 +38,20 @@ LEX_SYSTEM = """你是一部英汉／汉英双语词典的释义助手。只输�
 【输出格式】严格 JSON：{"target": "...", "note": "...", "confidence": "high|medium|low"}"""
 
 
+def lex_system(target_lang: str = "zh-Hans", *,
+               ui_language: str = "zh-Hans") -> str:
+    """LEX_SYSTEM with the target output language made explicit.
+
+    ``LEX_SYSTEM`` stays untouched for backward compatibility; this builder
+    swaps the hardcoded 简体中文 wording for the active target language so the
+    word-only dictionary step never answers in the wrong language.
+    """
+    tp = languages.target_profile(target_lang)
+    label = (f"{tp['name_zh']}译法（Target output language: "
+             f"{tp['native_name']} ({tp['bcp47']})）")
+    return LEX_SYSTEM.replace("简体中文译法", label)
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -158,7 +172,8 @@ def collect(book_id: str, ms: Manuscript, report: dict[str, Any],
 def enrich(book_id: str, candidates: list[dict[str, Any]],
            adapter: Any, settings: TranslationSettings,
            ms: Manuscript, progress: Any = None,
-           cancel: Any = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+           cancel: Any = None,
+           target_lang: str = "zh-Hans") -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Step 2: one word-only dictionary query per still-unknown candidate."""
     usage = {"requests": 0, "tokens_in": 0, "tokens_out": 0}
     if not candidates or not settings.lexicon_lookup or adapter is None:
@@ -182,7 +197,8 @@ def enrich(book_id: str, candidates: list[dict[str, Any]],
         budget -= 1
         try:
             result = adapter.complete(
-                LEX_SYSTEM, "<WORD>" + str(row["source"]) + "</WORD>\n只输出 JSON。",
+                lex_system(target_lang),
+                "<WORD>" + str(row["source"]) + "</WORD>\n只输出 JSON。",
                 "lexicon")
             payload = result.payload if isinstance(result.payload, dict) else {}
             if not payload and getattr(result, "raw", ""):
@@ -218,7 +234,8 @@ def enrich(book_id: str, candidates: list[dict[str, Any]],
 
 def scan(book_id: str, report: dict[str, Any] | None = None,
          adapter: Any = None, use_model: bool = True,
-         progress: Any = None, cancel: Any = None) -> dict[str, Any]:
+         progress: Any = None, cancel: Any = None,
+         target_lang: str = "zh-Hans") -> dict[str, Any]:
     """Collect → book lookup → bounded model dictionary → persist candidates."""
     ms = store.load_manuscript(book_id)
     settings = store.load_settings(book_id)
@@ -242,7 +259,8 @@ def scan(book_id: str, report: dict[str, Any] | None = None,
     usage = {"requests": 0, "tokens_in": 0, "tokens_out": 0}
     if use_model:
         merged, usage = enrich(book_id, merged, adapter, lookup_settings, ms,
-                               progress=progress, cancel=cancel)
+                               progress=progress, cancel=cancel,
+                               target_lang=target_lang)
     final = [c for c in stale.values()] + merged
     final.sort(key=lambda c: (c.get("status") != "pending", c.get("source", "").lower()))
     for i, row in enumerate(final, 1):

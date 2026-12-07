@@ -44,7 +44,127 @@ const S = {
   searchHighlight: null,
   lastTask: null, lastTrial: null,
 };
-const LANG_LABEL = { en: "英语", fr: "法语", de: "德语", ru: "俄语", ja: "日语", it: "意大利语", es: "西班牙语" };
+const LANG_LABEL = {
+  "zh-Hans": "简体中文", "zh-Hant": "繁体中文（通用）", "zh-TW": "繁体中文（台湾）",
+  "zh-HK": "繁体中文（香港）", en: "英语", ja: "日语", ko: "韩语", fr: "法语",
+  de: "德语", es: "西班牙语", it: "意大利语", ru: "俄语", auto: "自动检测"
+};
+const CHINESE_VARIANTS = ["zh-Hans", "zh-Hant", "zh-TW", "zh-HK"];
+const SCRIPT_CONVERT_MODES = ["auto", "llm", "opencc"];
+
+function isChineseVariant(code) {
+  return CHINESE_VARIANTS.indexOf(String(code || "").trim()) >= 0;
+}
+
+function isChineseScriptPair(src, tgt) {
+  return isChineseVariant(src) && isChineseVariant(tgt) && String(src) !== String(tgt);
+}
+
+function langLabel(code) {
+  const key = String(code || "").trim();
+  if (!key) return "—";
+  return LANG_LABEL[key] || key;
+}
+
+function resolveSelectedLang(selId, customId) {
+  const sel = $(selId);
+  const raw = sel ? String(sel.value || "").trim() : "";
+  if (raw === "custom") {
+    const box = $(customId);
+    const typed = box ? String(box.value || "").trim() : "";
+    return typed || "custom";
+  }
+  return raw;
+}
+
+function fillLangSelect(selId, customId, value) {
+  const sel = $(selId);
+  const box = $(customId);
+  const want = String(value == null ? "" : value).trim();
+  let matched = false;
+  if (sel) {
+    const opts = Array.prototype.slice.call(sel.options || []);
+    matched = opts.some((o) => String(o.value) === want);
+    if (matched) {
+      sel.value = want;
+    } else {
+      const hasCustom = opts.some((o) => String(o.value) === "custom");
+      if (hasCustom) sel.value = "custom";
+    }
+  }
+  if (box) {
+    if (matched) {
+      box.value = "";
+      box.hidden = true;
+    } else {
+      box.value = want;
+      box.hidden = false;
+    }
+  }
+  return matched;
+}
+
+function bindLanguagePairEvents() {
+  const srcSel = $("sourceLanguage");
+  const tgtSel = $("targetLanguage");
+  if (srcSel) srcSel.addEventListener("change", () => updateLanguagePairUI(true));
+  if (tgtSel) tgtSel.addEventListener("change", () => updateLanguagePairUI(true));
+  const modeSel = $("scriptConvertMode");
+  if (modeSel) modeSel.addEventListener("change", () => updateLanguagePairUI(false));
+  const preserveBox = $("preserveSourceTerms");
+  if (preserveBox) preserveBox.addEventListener("change", () => updateLanguagePairUI(false));
+  const swapBtn = $("btnSwapLanguages");
+  if (swapBtn) {
+    swapBtn.addEventListener("click", () => {
+      const src = resolveSelectedLang("sourceLanguage", "sourceLanguageCustom");
+      const tgt = resolveSelectedLang("targetLanguage", "targetLanguageCustom");
+      if (!src || src === "auto") return;
+      fillLangSelect("sourceLanguage", "sourceLanguageCustom", tgt || "zh-Hans");
+      fillLangSelect("targetLanguage", "targetLanguageCustom", src);
+      updateLanguagePairUI(true);
+    });
+  }
+}
+
+function updateLanguagePairUI(autoDefault) {
+  const src = resolveSelectedLang("sourceLanguage", "sourceLanguageCustom");
+  const tgt = resolveSelectedLang("targetLanguage", "targetLanguageCustom");
+  [["sourceLanguage", "sourceLanguageCustom"], ["targetLanguage", "targetLanguageCustom"]]
+    .forEach(([selId, customId]) => {
+      const sel = $(selId);
+      const box = $(customId);
+      if (sel && box) box.hidden = String(sel.value || "") !== "custom";
+    });
+  const bar = $("scriptConvertBar");
+  const legacy = $("chineseVariant");
+  const legacyRow = legacy ? (legacy.closest("label") || legacy) : null;
+  const legacyNote = $("chineseVariantNote");
+  const legacyBtn = $("btnChineseConvert");
+  const legacyWrap = legacyBtn ? (legacyBtn.closest(".row") || legacyBtn) : null;
+  const foreign = $("foreignPolicy");
+  const foreignRow = foreign ? (foreign.closest("label") || foreign) : null;
+  const pair = isChineseScriptPair(src, tgt);
+  if (bar) bar.hidden = !pair;
+  if (legacyRow) legacyRow.hidden = pair || !isChineseVariant(tgt);
+  if (legacyNote) legacyNote.hidden = pair || !isChineseVariant(tgt);
+  if (legacyWrap) legacyWrap.hidden = pair || !isChineseVariant(tgt);
+  if (foreignRow) foreignRow.hidden = pair;
+  if (pair) {
+    const preserve = $("preserveSourceTerms");
+    if (preserve && autoDefault) preserve.checked = (tgt === "zh-Hans");
+    const mode = $("scriptConvertMode");
+    if (mode && SCRIPT_CONVERT_MODES.indexOf(String(mode.value || "")) < 0) mode.value = "auto";
+    const hint = $("scriptConvertHint");
+    if (hint) {
+      const keep = preserve ? !!preserve.checked : (tgt === "zh-Hans");
+      hint.textContent = langLabel(src) + " → " + langLabel(tgt) + "：" +
+        (keep
+          ? "保持源文本用词，走本地 OpenCC 0-Token 纯字形转换，不改地域用词。"
+          : "不保持源文本用词，走 AI 语境本地化（字形＋地域用词），避免机械替换造成误改。");
+    }
+  }
+  return { src, tgt, pair };
+}
 const TERM_STATUS = { auto: "自动建议", confirmed: "人工决定", pending: "待人工决定" };
 const $ = (id) => document.getElementById(id);
 
@@ -223,7 +343,9 @@ function statusDetailHtml(s, l) {
     ["视觉模型", l.vision_model || "—"],
     ["密钥", l.has_key ? "已配置（" + (l.key_source || "本机") + "）" : "尚未配置"],
     ["源语言", (Array.isArray(s.source_languages)
-      ? s.source_languages.map((x) => x.label).join(" / ") : "英语 / 法语 / 德语 / 俄语 / 日语 / 意大利语 / 西班牙语") + " → 简体中文"],
+      ? s.source_languages.map((x) => x.label).join(" / ") : "英语 / 法语 / 德语 / 俄语 / 日语 / 意大利语 / 西班牙语") +
+      " → " + langLabel(s.target_language || "zh-Hans") +
+      (s.source_language ? "（本书源语言：" + langLabel(s.source_language) + "）" : "")],
     ["Calibre", s.calibre && s.calibre.installed
       ? "已找到（" + (s.calibre.directory || "") + "）" : "未安装，自动转换已禁用"],
     ["支持格式", fmtText || "—"],
@@ -1068,7 +1190,14 @@ function applyFormatUI(book) {
 
 function fillSettings(cfg) {
   S.settingsDefaults = { ...(cfg || {}) };
-  $("sourceLanguage").value = cfg.source_language || "en";
+  fillLangSelect("sourceLanguage", "sourceLanguageCustom", cfg.source_language || "en");
+  fillLangSelect("targetLanguage", "targetLanguageCustom", cfg.target_language || "zh-Hans");
+  const tgtLang = resolveSelectedLang("targetLanguage", "targetLanguageCustom") || "zh-Hans";
+  $("scriptConvertMode").value = SCRIPT_CONVERT_MODES.indexOf(String(cfg.script_convert_mode || "")) >= 0
+    ? cfg.script_convert_mode : "auto";
+  $("preserveSourceTerms").checked = cfg.preserve_source_terms == null
+    ? (tgtLang === "zh-Hans") : !!cfg.preserve_source_terms;
+  updateLanguagePairUI(false);
   $("pdfQualityBlock").checked = cfg.pdf_quality_block !== false;
   $("pdfRepairBreaks").checked = cfg.pdf_repair_breaks !== false;
   $("pdfThreshold").value = cfg.pdf_gibberish_threshold == null ? 0.28 : cfg.pdf_gibberish_threshold;
@@ -1105,8 +1234,14 @@ function readSettings(forceConfirm) {
     const [target, forbidden] = (right || "").split("|").map((x) => x.trim());
     return { source: left || "", target: target || "", status: "locked", forbidden: forbidden ? forbidden.split(/[,，]/).map((x) => x.trim()).filter(Boolean) : [] };
   }).filter((e) => e.source && e.target);
+  const src = resolveSelectedLang("sourceLanguage", "sourceLanguageCustom") || "en";
+  const tgt = resolveSelectedLang("targetLanguage", "targetLanguageCustom") || "zh-Hans";
   return {
-    source_language: $("sourceLanguage").value || "en",
+    source_language: src,
+    target_language: tgt,
+    script_convert_mode: ($("scriptConvertMode") && $("scriptConvertMode").value) || "auto",
+    preserve_source_terms: isChineseScriptPair(src, tgt)
+      ? !!($("preserveSourceTerms") && $("preserveSourceTerms").checked) : null,
     pdf_quality_block: $("pdfQualityBlock").checked,
     pdf_repair_breaks: $("pdfRepairBreaks").checked,
     pdf_gibberish_threshold: $("pdfThreshold").value === "" ? 0.28 : Number($("pdfThreshold").value),
@@ -3865,15 +4000,44 @@ function renderLearnTargets() {
   }
 }
 
+function tplLangOf(t) {
+  const f = (t && t.fields) || {};
+  return {
+    src: String((t && t.source_lang) || f.source_lang || ""),
+    tgt: String((t && t.target_lang) || f.target_lang || ""),
+  };
+}
+
+function tplLangBadgeHtml(t) {
+  const l = tplLangOf(t);
+  const text = (!l.src && !l.tgt) ? "通用" : (langLabel(l.src || "auto") + " → " + langLabel(l.tgt || "auto"));
+  return "<span class='tpl-lang-badge'>" + esc(text) + "</span>";
+}
+
+function tplMatchesTargetFilter(t, filter) {
+  const l = tplLangOf(t);
+  if (!filter) return true;
+  if (filter === "__universal__") return !l.tgt;
+  return l.tgt === filter || !l.tgt;
+}
+
 function renderTemplates(bound) {
-  const list = S.tpl.templates || [];
+  const allTemplates = S.tpl.templates || [];
+  const filterEl = $("tplTargetFilter");
+  const targetFilter = filterEl ? String(filterEl.value || "") : "";
+  const list = allTemplates.filter((t) => tplMatchesTargetFilter(t, targetFilter));
+  if (filterEl && !filterEl.dataset.bound) {
+    filterEl.dataset.bound = "1";
+    filterEl.addEventListener("change", () => renderTemplates(S.tplBound || null));
+  }
   const bid = S.binding.template_id || "";
   $("tplBindSelect").innerHTML = "<option value=''>不绑定模板</option>" + list.map((t) =>
-    "<option value='" + esc(t.id) + "'>" + esc(t.name) + " · " +
+    "<option value='" + esc(t.id) + "'>" + esc(t.name) + " · " + tplLangBadgeHtml(t) + " · " +
     esc((S.tpl.kinds.find((k) => k.id === t.kind) || {}).label || t.kind) +
     (t.parent ? "（继承）" : "") + (t.enabled ? "" : "（已停用）") + "</option>").join("");
   $("tplBindSelect").value = bid;
   const eff = (bound && bound.template) || null;
+  S.tplBound = bound || null;
   $("tplBoundMeta").textContent = eff ? " 当前：" + eff.name : " 未绑定";
   const f = (eff && eff.fields) || {};
   $("tplBoundCard").innerHTML = eff
@@ -5246,6 +5410,10 @@ async function addLearnJob() {
   const idx = ($("queueList").querySelectorAll(".qitem").length || 0) + 1;
   fd.append("name", $("parName").value.trim() || ("待办 " + idx));
   fd.append("book_id", bookId);
+  const _refSrc = ($("refSourceLang") && $("refSourceLang").value) || "";
+  const _refTgt = ($("refTargetLang") && $("refTargetLang").value) || "";
+  if (_refSrc && _refSrc !== "auto") fd.append("source_lang", _refSrc);
+  if (_refTgt && _refTgt !== "auto") fd.append("target_lang", _refTgt);
 
   fd.append("use_model", $("learnUseModel").checked ? "true" : "false");
   fd.append("learn_level", ($("learnLevel") && $("learnLevel").value) || "standard");

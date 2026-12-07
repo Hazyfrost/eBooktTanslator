@@ -1,9 +1,11 @@
-"""learned-template/v3 template learning engine (Contract v2)."""
+"""learned-template/v3 template learning engine (Contract v2 / v4 §4.3)."""
 from __future__ import annotations
 
 import json
 import re
 from typing import Any
+
+from . import languages
 
 TRUNCATE_CHARS = 900
 
@@ -12,13 +14,13 @@ Return JSON: {"genre_craft":[{dimension,trigger,operation,literal_pitfall,why_ge
 "universal_craft":[{dimension,trigger,operation,literal_pitfall,topic_tags,trigger_keywords,evidence:{pair_ref,source,target}}],
 "exemplars":[{scope_tag,dimension,source,literal_pitfall,target,note,pair_ref}],
 "avoid":[str],"terms":[{source,target}]}
-Rules MUST name a concrete syntax/lexical trigger + operation. NO platitudes (忠实原文/自然流畅/信达雅).
+Rules MUST name a concrete syntax/lexical trigger + operation. NO platitudes (忠实原文/自然流畅/信达雅/be natural and fluent).
 Good: trigger="嵌套后置定语从句" operation="拆为独立短句，先主干后修饰" literal_pitfall="保留长定语链导致头重脚轻".
 Bad: operation="忠实原文，语言流畅".
 genre_craft = fits THIS genre only. universal_craft = anti-translationese across all genres.
 OPTIONAL routing metadata on EVERY genre_craft / universal_craft rule (used for cross-template recall; omit if unsure):
 - topic_tags: <=5 short topic labels (str, <=32 chars) this rule belongs to, e.g. ["辩证法","扬弃","认识论"].
-- trigger_keywords: <=10 multilingual (source-language + English/German/French) domain or stem keywords that signal this rule applies,
+- trigger_keywords: <=10 keywords in the SOURCE and TARGET languages (plus English/German/French stems) that signal this rule applies,
   e.g. ["dialectic","aufhebung","sublate","negation","contradiction"]. Prefer specific terms/stems over generic words."""
 
 SYNTHESIZE_SYSTEM_V3 = """Merge chunk craft candidates into a final learned-template/v3 profile.
@@ -27,18 +29,45 @@ Prune platitudes. Select 4-6 diverse exemplars. Return same JSON keys as input p
 Keep evidence grounded in provided samples; never invent quotes.
 Also merge and keep OPTIONAL routing metadata on each genre_craft / universal_craft rule:
 - topic_tags: <=5 short topic labels (str, <=32 chars), union of candidates, most representative first.
-- trigger_keywords: <=10 multilingual domain/stem keywords (str, <=40 chars) that signal this rule applies; dedupe case-insensitively.
+- trigger_keywords: <=10 keywords (str, <=40 chars) in the source & target languages that signal this rule applies; dedupe case-insensitively.
 Omit these keys entirely when no candidate provides them."""
 
 _DIMENSIONS = ["句法重组", "词性转换", "衔接与断句", "选词与语域", "修辞与节奏", "对话与语气", "专名与文化词", "标点习惯"]
 _BUCKETS = ["长句拆合", "主语语态转换", "连接词隐化", "修辞与语域", "对话与腔调", "专名与文化词"]
-_PLATITUDES = re.compile(r"忠实原文|语言流畅|自然流畅|准确传达|信达雅|贴合语境|保持原味|符合中文习惯|通顺自然")
+_PLATITUDES = re.compile(
+    r"忠实原文|语言流畅|自然流畅|准确传达|信达雅|贴合语境|保持原味|符合中文习惯|通顺自然"
+    r"|be\s+natural|natural\s+and\s+fluent|faithful\s+to\s+the\s+(?:original|source)|fluent\s+and\s+accurate"
+    r"|accurate\s+and\s+fluent|smooth\s+and\s+natural|keep\s+the\s+original\s+flavou?r",
+    re.I,
+)
 _STATS = re.compile(r"平均句长|字数比|每百字逗号")
-_SENT_END = re.compile(r"[.?!。？！；;]")
+_DEFAULT_SENT_END = r"[.?!。？！；;]"
 _FENCE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.I)
+# Concrete structural/lexical markers that prove a rule is NOT a platitude.
+_CONCRETE = re.compile(
+    r"从句|定语|状语|被动|主动|名词化|代词|连接词|标点|语序|拆|合|省略|补|前置|后置"
+    r"|relative\s+clause|participle|passive|active\s+voice|nominali[sz]|pronoun|conjunction|punctuation"
+    r"|word\s+order|split|merge|omit|ellipsis|front|post-?modif|apposit|gerund|infinitive"
+    r"|→|->|=>|「|」|『|』|`|“|”|‘|’|\"|'"
+    r"|[\u3040-\u30ff]|[\uac00-\ud7af]",
+    re.I,
+)
 
 
-def truncate_sentence_boundary(text: str, limit: int = TRUNCATE_CHARS) -> str:
+def _sent_end_re(target_lang: str) -> re.Pattern[str]:
+    # truncate_sentence_boundary() is applied to BOTH source and target texts, so the
+    # boundary regex must accept the target language's sentence enders AND the generic
+    # [。！？；.!?] set (e.g. English source with ".!?" while target is Chinese).
+    try:
+        pat = languages.target_profile(target_lang).get("sentence_end_re") or _DEFAULT_SENT_END
+    except Exception:
+        pat = _DEFAULT_SENT_END
+    if not pat:
+        pat = _DEFAULT_SENT_END
+    return re.compile(f"(?:{pat})|(?:{_DEFAULT_SENT_END})")
+
+
+def truncate_sentence_boundary(text: str, limit: int = TRUNCATE_CHARS, target_lang: str = "zh-Hans") -> str:
     if not text:
         return ""
     text = text.strip()
@@ -46,7 +75,7 @@ def truncate_sentence_boundary(text: str, limit: int = TRUNCATE_CHARS) -> str:
         return text
     window = text[:limit]
     best = -1
-    for m in _SENT_END.finditer(window):
+    for m in _sent_end_re(target_lang).finditer(window):
         best = m.end()
     if best >= int(limit * 0.6):
         return window[:best].strip()
@@ -156,8 +185,8 @@ def _is_platitude(rule: dict[str, Any]) -> bool:
     if _STATS.search(blob):
         return True
     if _PLATITUDES.search(blob):
-        concrete = bool(re.search(r"从句|定语|状语|被动|主动|名词化|代词|连接词|标点|语序|拆|合|省略|补|前置|后置", blob))
-        return not concrete
+        # Concrete structural/lexical markers (any language) rescue a rule from platitude rejection.
+        return not bool(_CONCRETE.search(blob))
     return False
 
 
@@ -385,12 +414,27 @@ def _merge(chunks: list[dict[str, Any]]) -> dict[str, Any]:
             "exemplars": ex[:6], "avoid": avoid[:6], "terms": list(terms.values())[:40]}
 
 
+def _pair_header(source_lang: str, target_lang: str, ui_language: str) -> str:
+    """Declare the real source/target languages; meta descriptions stay in ui_language (Chinese)."""
+    try:
+        sp = languages.profile(source_lang)
+        tp = languages.target_profile(target_lang)
+    except Exception:
+        return ""
+    return (f"源语言：{sp.get('name_zh', source_lang)} ({sp.get('bcp47', source_lang)}) → "
+            f"目标语言：{tp.get('name_zh', target_lang)} ({tp.get('native_name', target_lang)} / {tp.get('bcp47', target_lang)})\n"
+            f"规则说明（trigger/operation）用中文（{ui_language}）；exemplars 的 source 用源语言、target 用目标语言；"
+            f"trigger_keywords 用源语言与目标语言。")
+
+
 def learn_v3(samples: list[dict[str, Any]], differences: Any = None, adapter: Any = None, *,
              level: str = "standard", signals: Any = None, focus: str = "", reference: str = "",
              local_context: Any = "", cancel_probe: Any = None, usage_recorder: Any = None,
-             cache_mod: Any = None) -> dict[str, Any]:
+             cache_mod: Any = None, source_lang: str = "auto", target_lang: str = "zh-Hans",
+             ui_language: str = "zh-Hans") -> dict[str, Any]:
     samples = samples or []
-    prefix = "\n".join(x for x in (focus, reference) if x)
+    header = _pair_header(source_lang, target_lang, ui_language)
+    prefix = "\n".join(x for x in (header, focus, reference) if x)
     ctx = local_context if isinstance(local_context, str) else json.dumps(local_context, ensure_ascii=False)
     quality_warning = ""
     if adapter is None:
@@ -404,8 +448,8 @@ def learn_v3(samples: list[dict[str, Any]], differences: Any = None, adapter: An
         lines = []
         for p in ch:
             ref = p.get("local_ref", "")
-            lines.append(f"[{ref}] SRC: {truncate_sentence_boundary(str(p.get('source') or p.get('src') or ''))}\n"
-                         f"TGT: {truncate_sentence_boundary(str(p.get('target') or p.get('tgt') or ''))}")
+            lines.append(f"[{ref}] SRC: {truncate_sentence_boundary(str(p.get('source') or p.get('src') or ''), target_lang=target_lang)}\n"
+                         f"TGT: {truncate_sentence_boundary(str(p.get('target') or p.get('tgt') or ''), target_lang=target_lang)}")
         user = (f"{prefix}\n{ctx}\n\n" if (prefix or ctx) else "") + "\n\n".join(lines)
         if cancel_probe and callable(cancel_probe) and cancel_probe():
             break
@@ -464,6 +508,8 @@ def learn_v3(samples: list[dict[str, Any]], differences: Any = None, adapter: An
         "schema": "learned-template/v3",
         "genre": validated.get("genre", ""),
         "scope": (focus or "")[:200],
+        "source_lang": source_lang or "auto",
+        "target_lang": target_lang or "zh-Hans",
         "signals": signals if isinstance(signals, dict) else {},
         "genre_craft": validated["genre_craft"],
         "universal_craft": validated["universal_craft"],
@@ -488,6 +534,8 @@ def clean_v3_profile(raw: Any) -> dict[str, Any] | None:
     cleaned = {
         "schema": "learned-template/v3",
         "genre": v["genre"], "scope": str(raw.get("scope", ""))[:200],
+        "source_lang": str(raw.get("source_lang", "") or "")[:32],
+        "target_lang": str(raw.get("target_lang", "") or "")[:32],
         "signals": raw.get("signals") if isinstance(raw.get("signals"), dict) else {},
         "genre_craft": v["genre_craft"], "universal_craft": v["universal_craft"],
         "exemplars": v["exemplars"], "avoid": v["avoid"], "terms": v["terms"],

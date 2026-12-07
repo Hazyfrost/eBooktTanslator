@@ -2,11 +2,215 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 _IS_MOBILE = os.environ.get("ET_MOBILE") == "1"
+
+# ---------------------------------------------------------------------------
+# Contract v1 §1.2 — language codes & syntax mode
+#
+# The 12 first-class built-in languages (bidirectional source & target) plus
+# arbitrary valid custom BCP-47 tags. Normalisation is done here with a pure
+# regex/dict helper so importing this module never pulls in ``app.languages``
+# (which would risk a circular import); ``app.languages`` is only consulted
+# lazily, inside a validator, as a best-effort cross-check.
+# ---------------------------------------------------------------------------
+
+BUILTIN_LANGUAGES: tuple[str, ...] = (
+    "zh-Hans", "zh-Hant", "zh-TW", "zh-HK",
+    "en", "ja", "ko", "fr", "de", "es", "it", "ru",
+)
+CHINESE_VARIANTS: tuple[str, ...] = ("zh-Hans", "zh-Hant", "zh-TW", "zh-HK")
+# Legacy 7-language source list, kept for reference/backward compatibility.
+LEGACY_SOURCE_LANGUAGES: tuple[str, ...] = ("en", "fr", "de", "ru", "ja", "it", "es")
+
+DEFAULT_SOURCE_LANGUAGE = "en"
+DEFAULT_TARGET_LANGUAGE = "zh-Hans"
+DEFAULT_UI_LANGUAGE = "zh-Hans"
+
+# BCP-47 shape: 2-3 letter primary subtag + optional alphanumeric subtags.
+_BCP47_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
+# Anything that is not a letter/digit/hyphen (control chars, spaces, …).
+_BAD_CODE_RE = re.compile(r"[^A-Za-z0-9-]")
+
+# Case-insensitive aliases -> canonical built-in code.
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "zh": "zh-Hans",
+    "zh-cn": "zh-Hans",
+    "zh_cn": "zh-Hans",
+    "zh-sg": "zh-Hans",
+    "zh-sg-hans": "zh-Hans",
+    "zh-hans": "zh-Hans",
+    "zh-hans-cn": "zh-Hans",
+    "zh-hant": "zh-Hant",
+    "zh-hant-tw": "zh-TW",
+    "zh-tw": "zh-TW",
+    "zh_tw": "zh-TW",
+    "zh-hk": "zh-HK",
+    "zh_hk": "zh-HK",
+    "zh-mo": "zh-HK",
+    "zh-hant-hk": "zh-HK",
+    "en": "en", "en-us": "en", "en-gb": "en", "en_us": "en", "en_gb": "en",
+    "ja": "ja", "ja-jp": "ja", "jp": "ja",
+    "ko": "ko", "ko-kr": "ko", "kr": "ko",
+    "fr": "fr", "fr-fr": "fr",
+    "de": "de", "de-de": "de",
+    "es": "es", "es-es": "es",
+    "it": "it", "it-it": "it",
+    "ru": "ru", "ru-ru": "ru",
+}
+
+# Canonical casing for the built-ins (and the common custom tags we know).
+_CANONICAL_CASE: dict[str, str] = {code.lower(): code for code in BUILTIN_LANGUAGES}
+_CANONICAL_CASE.update({
+    "pt-br": "pt-BR", "pt-pt": "pt-PT", "ar": "ar", "nl": "nl", "vi": "vi",
+    "pl": "pl", "tr": "tr", "th": "th", "id": "id", "uk": "uk", "he": "he",
+    "fa": "fa", "ur": "ur", "hi": "hi", "sv": "sv", "da": "da", "fi": "fi",
+    "no": "no", "cs": "cs", "el": "el", "hu": "hu", "ro": "ro", "bg": "bg",
+})
+
+
+def _canonical_case(tag: str) -> str:
+    """Return ``tag`` with conventional BCP-47 casing (``pt-br`` -> ``pt-BR``)."""
+    known = _CANONICAL_CASE.get(tag.lower())
+    if known:
+        return known
+    parts = tag.split("-")
+    out = [parts[0].lower()]
+    for part in parts[1:]:
+        if len(part) == 4 and part.isalpha():
+            out.append(part.capitalize())      # script subtag: Hans, Hant, Latn
+        elif len(part) == 2 and part.isalpha():
+            out.append(part.upper())           # region subtag: TW, HK, BR
+        else:
+            out.append(part.lower())
+    return "-".join(out)
+
+
+def normalize_language_code(
+    lang: Any,
+    *,
+    allow_auto: bool = False,
+    allow_custom: bool = True,
+    default: str = DEFAULT_SOURCE_LANGUAGE,
+) -> str:
+    """Normalise a language code without importing ``app.languages``.
+
+    * case-insensitive aliases (``zh-cn`` -> ``zh-Hans``, ``zh-tw`` -> ``zh-TW``,
+      ``zh-hk`` -> ``zh-HK``, ``zh-hant`` -> ``zh-Hant``, ``zh`` -> ``zh-Hans``)
+    * ``"auto"`` is returned as ``"auto"`` only when ``allow_auto`` is true
+    * valid custom BCP-47 tags are returned with canonical casing
+    * anything else (empty, control chars, malformed) falls back to ``default``
+    """
+    if lang is None:
+        return default
+    raw = str(lang).strip()
+    if not raw:
+        return default
+    if _BAD_CODE_RE.search(raw):
+        return default
+    key = raw.lower()
+    if key == "auto":
+        return "auto" if allow_auto else default
+    alias = _LANGUAGE_ALIASES.get(key)
+    if alias:
+        return alias
+    if not allow_custom:
+        return default
+    # Underscore-separated tags (zh_tw, zh_hk, en_us) are aliases, not BCP-47.
+    tag = raw.replace("_", "-")
+    if not _BCP47_RE.match(tag):
+        return default
+    return _canonical_case(tag)
+
+
+def _languages_module_normalize(code: str) -> str:
+    """Best-effort cross-check against ``app.languages`` (lazy import).
+
+    ``app.languages`` is only consulted for codes this module does not already
+    know (i.e. custom BCP-47 tags), and only when it advertises the Contract v1
+    ``BUILTIN_LANGUAGES`` tuple — an older ``languages.py`` that still collapses
+    everything to ``"en"`` must never override the local normalisation.
+
+    Never raises: a missing/older ``app.languages`` (or a circular import at
+    call time) simply leaves the locally normalised code untouched.
+    """
+    if code in BUILTIN_LANGUAGES or code == "auto":
+        return code
+    try:  # pragma: no cover - depends on the surrounding app package
+        from app import languages as _languages  # noqa: PLC0415 (lazy on purpose)
+
+        if not hasattr(_languages, "BUILTIN_LANGUAGES"):
+            return code
+        fn = getattr(_languages, "normalize_code", None)
+        if callable(fn):
+            try:
+                out = fn(code, allow_custom=True, allow_auto=False)
+            except TypeError:
+                out = fn(code)
+            if isinstance(out, str) and out:
+                return out
+    except Exception:
+        pass
+    return code
+
+
+def normalize_source_language(lang: Any) -> str:
+    """Source language: built-ins, ``"auto"`` or a valid custom BCP-47 tag."""
+    code = normalize_language_code(lang, allow_auto=True, allow_custom=True,
+                                   default=DEFAULT_SOURCE_LANGUAGE)
+    if code == "auto":
+        return code
+    return _languages_module_normalize(code)
+
+
+def normalize_target_language(lang: Any) -> str:
+    """Target language: built-ins or a valid custom BCP-47 tag; ``"auto"`` is rejected."""
+    code = normalize_language_code(lang, allow_auto=False, allow_custom=True,
+                                   default=DEFAULT_TARGET_LANGUAGE)
+    return _languages_module_normalize(code)
+
+
+def normalize_ui_language(lang: Any) -> str:
+    """UI/meta language: same rules as the target language."""
+    return normalize_target_language(lang)
+
+
+# ---- syntax mode (Contract v1 §1.2) ---------------------------------------
+
+SYNTAX_MODES: tuple[str, ...] = (
+    "target_idiomatic", "source_faithful", "chinese", "source",
+)
+DEFAULT_SYNTAX_MODE = "target_idiomatic"
+# Legacy values stay accepted and map cleanly onto the new names.
+SYNTAX_MODE_ALIASES: dict[str, str] = {
+    "chinese": "target_idiomatic",
+    "source": "source_faithful",
+}
+
+
+def normalize_syntax_mode(mode: Any) -> str:
+    """Map legacy ``"chinese"``/``"source"`` onto the Contract v1 names."""
+    if mode is None:
+        return DEFAULT_SYNTAX_MODE
+    key = str(mode).strip().lower()
+    if not key:
+        return DEFAULT_SYNTAX_MODE
+    return SYNTAX_MODE_ALIASES.get(key, key)
+
+
+def is_idiomatic_syntax(mode: str) -> bool:
+    """True when ``mode`` asks for target-idiomatic (Chinese-style) syntax."""
+    return normalize_syntax_mode(mode) == "target_idiomatic"
+
+
+# ---- script conversion (Contract v1 §1.2) ---------------------------------
+
+SCRIPT_CONVERT_MODES: tuple[str, ...] = ("auto", "llm", "opencc")
+DEFAULT_SCRIPT_CONVERT_MODE = "auto"
 
 # Shared so the speed report and the settings UI never disagree about the
 # out-of-the-box value. Keep it modest on desktop (4); mobile defaults to 6
@@ -24,18 +228,35 @@ class GlossaryEntry(BaseModel):
 
 
 class TranslationSettings(BaseModel):
-    # Target stays Simplified Chinese; only the source language is extensible.
-    source_language: Literal["en", "fr", "de", "ru", "ja", "it", "es"] = "en"
-    target_language: Literal["zh-Hans"] = "zh-Hans"
+    # Contract v1 §1.2: 12 first-class built-in languages (bidirectional) plus
+    # arbitrary valid custom BCP-47 tags. The source additionally accepts
+    # "auto" (auto-detect); the target rejects "auto" and falls back to
+    # "zh-Hans". Codes are normalised case-insensitively (zh-cn -> zh-Hans,
+    # zh-tw -> zh-TW, zh-hk -> zh-HK, zh-hant -> zh-Hant, zh -> zh-Hans).
+    source_language: str = DEFAULT_SOURCE_LANGUAGE
+    target_language: str = DEFAULT_TARGET_LANGUAGE
+    # Reserved for future UI i18n; outline/UI labels stay Chinese for now.
+    ui_language: str = DEFAULT_UI_LANGUAGE
     style: Literal["literal", "balanced", "popular", "popular_science"] = "literal"
-    # How the sentence is rebuilt. "chinese" (default) splits the source's
-    # nested clauses and reorders them the way Chinese prose works (time /
-    # condition first, main clause last, short clauses in sequence), converts
-    # abstract noun phrases into verb phrases, turns avoidable passives into
-    # active or subjectless sentences, drops meaningless articles and repeated
-    # pronouns, and connects clauses with Chinese function words instead of
-    # translating every and/but/which. "source" keeps the source word order.
-    syntax_mode: Literal["chinese", "source"] = "chinese"
+    # How the sentence is rebuilt. "target_idiomatic" (default) splits the
+    # source's nested clauses and reorders them the way the target language's
+    # prose works (time / condition first, main clause last, short clauses in
+    # sequence), converts abstract noun phrases into verb phrases, turns
+    # avoidable passives into active or subjectless sentences, drops
+    # meaningless articles and repeated pronouns, and connects clauses with
+    # native function words instead of translating every and/but/which.
+    # "source_faithful" keeps the source word order. The legacy values
+    # "chinese" and "source" remain accepted and are mapped onto the new names
+    # by the validator below.
+    syntax_mode: Literal["target_idiomatic", "source_faithful",
+                         "chinese", "source"] = DEFAULT_SYNTAX_MODE
+    # Chinese script conversion engine (only active for Chinese script pairs):
+    # "auto" = directional default, "llm" = context-aware localisation,
+    # "opencc" = 0-token pure-script conversion.
+    script_convert_mode: Literal["auto", "llm", "opencc"] = DEFAULT_SCRIPT_CONVERT_MODE
+    # None = directional default (True for 繁→简, False for 简→繁);
+    # an explicit True/False overrides that default.
+    preserve_source_terms: bool | None = None
     # How far the translator may go when the author uses a metaphor, proverb,
     # joke or irony. "aware" is the default: recognise the device and convey
     # its effect instead of translating the words mechanically. "off" keeps
@@ -112,6 +333,57 @@ class TranslationSettings(BaseModel):
     # text is sent in the dictionary step and no offline dictionary is bundled.
     lexicon_lookup: bool = True
     lexicon_max: int = 12
+
+    # ---- Contract v1 §1.2 validators -------------------------------------
+    @field_validator("source_language", mode="before")
+    @classmethod
+    def _normalize_source_language(cls, value: Any) -> str:
+        return normalize_source_language(value)
+
+    @field_validator("target_language", mode="before")
+    @classmethod
+    def _normalize_target_language(cls, value: Any) -> str:
+        return normalize_target_language(value)
+
+    @field_validator("ui_language", mode="before")
+    @classmethod
+    def _normalize_ui_language(cls, value: Any) -> str:
+        return normalize_ui_language(value)
+
+    @field_validator("syntax_mode", mode="before")
+    @classmethod
+    def _normalize_syntax_mode(cls, value: Any) -> str:
+        # "chinese" -> "target_idiomatic", "source" -> "source_faithful".
+        return normalize_syntax_mode(value)
+
+    @staticmethod
+    def is_idiomatic_syntax(mode: str) -> bool:
+        """Same contract as the module-level helper, reachable off the model."""
+        return is_idiomatic_syntax(mode)
+
+    @field_validator("script_convert_mode", mode="before")
+    @classmethod
+    def _normalize_script_convert_mode(cls, value: Any) -> str:
+        if value is None:
+            return DEFAULT_SCRIPT_CONVERT_MODE
+        key = str(value).strip().lower()
+        return key if key in SCRIPT_CONVERT_MODES else DEFAULT_SCRIPT_CONVERT_MODE
+
+    @field_validator("preserve_source_terms", mode="before")
+    @classmethod
+    def _normalize_preserve_source_terms(cls, value: Any) -> bool | None:
+        if value is None or isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        key = str(value).strip().lower()
+        if key in ("", "none", "null", "auto", "default"):
+            return None
+        if key in ("1", "true", "yes", "on"):
+            return True
+        if key in ("0", "false", "no", "off"):
+            return False
+        return None
 
 
 class ConnectionPayload(BaseModel):

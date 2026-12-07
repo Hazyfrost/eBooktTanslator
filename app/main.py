@@ -23,6 +23,7 @@ from . import (chinese, ai_review, calibre, config, connections, dictionary as d
                memory as memory_mod, names as names_mod, outline, parallel, pdf_ocr, references,
                report as report_mod, rules, store, studio, studio_queue, system_open,
                templates, termbook, usage as usage_mod, web_book)
+from . import core_terms
 from .core_terms import CORE_TERMS
 from .llm import LLMError, get_adapter
 from .pipeline import Pipeline, import_book
@@ -212,8 +213,11 @@ def status() -> dict[str, Any]:
         "data_dir": str(config.DATA_DIR),
         "source_language": config.SOURCE_LANGUAGE,
         "target_language": config.TARGET_LANGUAGE,
+        "languages": languages.list_languages(),
         "source_languages": [{"code": c, "label": languages.label(c)}
-                             for c in languages.SUPPORTED],
+                             for c in languages.BUILTIN_LANGUAGES],
+        "target_languages": [{"code": c, "label": languages.label(c)}
+                             for c in languages.BUILTIN_LANGUAGES],
         "formats": [{"key": k, **formats.info(k)}
                     for k in ("epub", "docx", "html", "txt", "md",
                               "pdf", "mobi", "azw3")],
@@ -221,7 +225,7 @@ def status() -> dict[str, Any]:
                           "MOBI/AZW3 经本机 Calibre 转 EPUB 解析，导出后再派生回原格式；"
                           "Calibre 转换产物一律是额外文件，不覆盖主导出；不支持 DRM"),
         "calibre": calibre.probe(),
-        "scope": ("阶段 0 + 1 + 2 + 3：英语／法语／德语译简体中文；可取消、限流/配额提示、"
+        "scope": ("阶段 0 + 1 + 2 + 3：多语种互译与简繁本地化；可取消、限流/配额提示、"
                   "token 与预计时间、Markdown 预览；术语对照表与独立译者注五种原生格式均支持；"
                   "翻译要求可保存为可继承的模板并可上传参考中译本学习翻译方法；"
                   "文字型 PDF 带质量门禁；MOBI/AZW3 与派生格式经本机 Calibre；"
@@ -262,7 +266,7 @@ def status() -> dict[str, Any]:
         "parallel_template_enabled": True,
         "web_import_enabled": True,
         "web_import_note": "只抓同一站点、同一目录下的页面；逐页请求，可先预览章节再导入",
-        "syntax_modes": ["chinese", "source"],
+        "syntax_modes": ["target_idiomatic", "source_faithful"],
         "context_modes": ["fast", "steady", "slow"],
         "concurrency_default": DEFAULT_CONCURRENCY,
     }
@@ -480,7 +484,10 @@ def residues(book_id: str) -> dict[str, Any]:
             spans = rules.untranslated_spans(source, plain, allowed, lang)
             spans += rules.untranslated_brackets(source, plain, allowed, lang)
             spans += rules.untranslated_phrases(source, plain, allowed, lang)
-            for term, target in CORE_TERMS.items():
+            src_lang = languages.normalize_code(ms.source_language)
+            tgt_lang = languages.normalize_code(getattr(ms, "target_language", "")
+                                                or config.TARGET_LANGUAGE)
+            for term, target in core_terms.terms_for_pair(src_lang, tgt_lang).items():
                 if (target not in plain
                         and re.search(r"(?<![\w])" + re.escape(term) + r"(?![\w])",
                                       source, re.IGNORECASE)
@@ -644,8 +651,11 @@ def set_settings(book_id: str, settings: TranslationSettings,
     # must keep using the same morphology outside the Pipeline.
     ms = store.load_manuscript(book_id)
     code = languages.normalize_code(settings.source_language)
-    if ms.source_language != code:
+    target_code = languages.normalize_code(
+        getattr(settings, "target_language", "") or config.TARGET_LANGUAGE)
+    if ms.source_language != code or getattr(ms, "target_language", "") != target_code:
         ms.source_language = code
+        setattr(ms, "target_language", target_code)
         store.save_manuscript(ms)
     saved: dict[str, Any] = {}
     if record and settings.custom_instructions.strip():
@@ -1817,10 +1827,13 @@ def list_references() -> dict[str, Any]:
 
 
 @app.post("/api/references/upload")
-async def upload_reference(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_reference(file: UploadFile = File(...),
+                           source_lang: str = Form(""),
+                           target_lang: str = Form("")) -> dict[str, Any]:
     content = await file.read()
     try:
-        return references.upload(file.filename or "", content)
+        return references.upload(file.filename or "", content,
+                                 target_lang=target_lang or config.TARGET_LANGUAGE)
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1939,11 +1952,14 @@ async def studio_analyze(reference: UploadFile = File(...),
                          original: UploadFile | None = File(None),
                          name: str = Form(""), book_id: str = Form(""),
                          use_model: bool = Form(True),
-                         level: str = Form("standard")) -> dict[str, Any]:
+                         level: str = Form("standard"),
+                         source_lang: str = Form(""),
+                         target_lang: str = Form("")) -> dict[str, Any]:
     ref_bytes = await reference.read()
     try:
         up = references.upload(reference.filename or "reference.epub", ref_bytes,
-                               require_samples=False)
+                               require_samples=False,
+                               target_lang=target_lang or config.TARGET_LANGUAGE)
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc
     rec = next((r for r in references.load()["items"] if r.get("id") == up["id"]), {})
@@ -1972,7 +1988,9 @@ async def studio_analyze_batch(references: list[UploadFile] = File(...),
                                original_map: str = Form(""),
                                name: str = Form(""),
                                use_model: bool = Form(True),
-                               level: str = Form("standard")) -> dict[str, Any]:
+                               level: str = Form("standard"),
+                               source_lang: str = Form(""),
+                               target_lang: str = Form("")) -> dict[str, Any]:
     """Several (original, Chinese edition) pairs -> one category-level template."""
     tmp_files: list[Path] = []
     try:
@@ -2003,7 +2021,8 @@ async def studio_analyze_batch(references: list[UploadFile] = File(...),
                           "original_path": origs[slot] if 0 <= slot < len(origs) else None,
                           "name": ""})
         adapter = get_adapter() if use_model else None
-        session = studio.analyze_many(items, adapter=adapter, name=name, level=level)
+        session = studio.analyze_many(items, adapter=adapter, name=name, level=level,
+                                      source_lang=source_lang, target_lang=target_lang)
         return {"ok": True, "session": session}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

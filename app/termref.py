@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 import httpx
 
-from . import glossary, names, store, termbook
+from . import glossary, languages, names, store, termbook
 from .manuscript import Manuscript
 from .schemas import GlossaryEntry, TranslationSettings
 
@@ -151,16 +151,17 @@ def _termbook_target(term: str, book_id: str) -> tuple[str, str]:
     return "", ""
 
 
-def _dictionary(term: str, adapter: Any, timeout: float) -> dict[str, Any] | None:
+def _dictionary(term: str, adapter: Any, timeout: float,
+                target_lang: str = "zh-Hans") -> dict[str, Any] | None:
     """Step 3: one word-only query, exactly like the 疑难词 dictionary step."""
     if adapter is None or getattr(adapter, "name", "") == "mock":
         return None
     if len(term.split()) != 1:
         return None  # the dictionary prompt is for a single lexical word
     try:
-        from .lexicon import LEX_SYSTEM
+        from .lexicon import lex_system
         result = adapter.complete(
-            LEX_SYSTEM, f"<WORD>{term}</WORD>\n只输出 JSON。", "termref",
+            lex_system(target_lang), f"<WORD>{term}</WORD>\n只输出 JSON。", "termref",
             timeout=timeout, max_tokens=300)
         payload = result.payload if isinstance(result.payload, dict) else {}
     except Exception:
@@ -173,34 +174,38 @@ def _dictionary(term: str, adapter: Any, timeout: float) -> dict[str, Any] | Non
             "evidence": str(payload.get("note") or "")[:200]}
 
 
-def _wiki(term: str, timeout: float) -> dict[str, Any] | None:
-    """Step 4a: enwiki langlink -> zhwiki search. Wikipedia before general web."""
+def _wiki(term: str, timeout: float,
+          target_lang: str = "zh-Hans") -> dict[str, Any] | None:
+    """Step 4a: enwiki langlink -> target-wiki search. Wikipedia before web."""
     if not term:
         return None
+    tp = languages.target_profile(target_lang)
+    wiki_code = str(tp.get("wiki_code") or "en")
+    lllang = wiki_code
     try:
         with httpx.Client(trust_env=True, follow_redirects=True, timeout=timeout,
                           headers={"User-Agent": names.WIKI_UA}) as client:
             r = client.get(names.ENWIKI, params={
                 "action": "query", "titles": term, "prop": "langlinks",
-                "lllang": "zh", "redirects": 1, "format": "json"}, timeout=timeout)
+                "lllang": lllang, "redirects": 1, "format": "json"}, timeout=timeout)
             pages = ((r.json() or {}).get("query") or {}).get("pages") or {}
             for page in pages.values():
                 for link in page.get("langlinks") or []:
                     zh = str(link.get("*") or link.get("title") or "").strip()
-                    if zh and CJK_RE.search(zh):
+                    if zh and languages.detect_script_match(zh, target_lang):
                         return {"target": zh, "origin": "wikipedia",
                                 "confidence": "medium",
                                 "evidence": f"enwiki langlink ← {term}"}
-            r = client.get(names.ZHWIKI, params={
+            r = client.get(names.wiki_api(wiki_code), params={
                 "action": "query", "list": "search", "srsearch": term,
                 "srlimit": 1, "format": "json"}, timeout=timeout)
             hits = ((r.json() or {}).get("query") or {}).get("search") or []
             if hits:
                 title = str(hits[0].get("title") or "").strip()
-                if title and CJK_RE.search(title):
+                if title and languages.detect_script_match(title, target_lang):
                     return {"target": title, "origin": "wikipedia",
                             "confidence": "low",
-                            "evidence": f"zhwiki search ← {term}"}
+                            "evidence": f"{wiki_code}wiki search ← {term}"}
     except Exception:
         return None
     return None
@@ -226,7 +231,8 @@ _RUN_FLAGS = threading.local()
 
 def resolve(term: str, book_id: str, settings: TranslationSettings,
             ms: Manuscript | None = None, adapter: Any = None,
-            timeout: float = 4.0) -> dict[str, Any]:
+            timeout: float = 4.0,
+            target_lang: str = "zh-Hans") -> dict[str, Any]:
     """Resolve one term through the required ladder; never raises."""
     source = str(term or "").strip()
     row: dict[str, Any] = {"source": source, "target": "", "origin": "none",
@@ -255,7 +261,9 @@ def resolve(term: str, book_id: str, settings: TranslationSettings,
         checks.append((_web, "web"))
     for fn, _label in checks:
         if fn is _dictionary:
-            found = fn(source, adapter, timeout)
+            found = fn(source, adapter, timeout, target_lang)
+        elif fn is _wiki:
+            found = fn(source, timeout, target_lang)
         else:
             found = fn(source, timeout)
         if found and str(found.get("target") or "").strip():
@@ -270,8 +278,11 @@ def ensure(book_id: str, ms: Manuscript, settings: TranslationSettings,
            adapter: Any = None, progress: Callable[[str], None] | None = None,
            cancel: Callable[[], bool] | None = None,
            limit: int = MAX_CANDIDATES,
-           budget_sec: float = 10.0) -> dict[str, Any]:
+           budget_sec: float = 10.0,
+           target_lang: str = "zh-Hans") -> dict[str, Any]:
     """Resolve new candidates for this book and persist the cache."""
+    target_lang = str(target_lang or getattr(settings, "target_language", "zh-Hans")
+                      or "zh-Hans")
     data = load_cache(book_id)
     terms = data.setdefault("terms", {})
     todo = [c for c in candidates(ms, settings, limit=limit)
@@ -290,7 +301,8 @@ def ensure(book_id: str, ms: Manuscript, settings: TranslationSettings,
         _RUN_FLAGS.wiki_ok = wiki_ok
         _RUN_FLAGS.web_ok = web_ok
         try:
-            return resolve(term, book_id, settings, ms, adapter)
+            return resolve(term, book_id, settings, ms, adapter,
+                           target_lang=target_lang)
         finally:
             _RUN_FLAGS.wiki_ok = True
             _RUN_FLAGS.web_ok = True

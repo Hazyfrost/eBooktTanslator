@@ -1943,3 +1943,34 @@ body.ai-review-full{overflow:hidden!important}
   .craft-card,.exemplar-card{background:var(--surface-muted)!important;border-color:var(--line)!important}
   .quality-warn{background:var(--warn-soft)!important;border-color:var(--warn)!important;color:var(--warn)!important}
 }
+
+/* 语言对选择条：源语言 ⇄ 目标语言 */
+.lang-pair-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:4px 0 8px}
+.lang-pair-bar .lang-select{flex:1 1 140px;min-width:0;max-width:220px}
+.lang-pair-bar .lang-custom{flex:1 1 90px;min-width:0;max-width:120px;font-size:12.5px}
+.lang-swap-btn{flex:0 0 auto;width:30px;height:30px;padding:0;line-height:1;
+  border:1px solid var(--line);border-radius:8px;background:var(--surface-muted);
+  color:inherit;font-size:15px;cursor:pointer}
+.lang-swap-btn:hover{border-color:var(--accent);color:var(--accent)}
+.lang-swap-btn:active{transform:scale(.94)}
+
+/* 字形转换条（源/目标同为中文但字形不同时显示） */
+.script-convert-bar{display:flex;flex-direction:column;gap:6px;margin:6px 0 10px;
+  padding:8px 10px;border:1px solid var(--line);border-left-width:3px;
+  border-radius:8px;background:var(--surface-muted)}
+.script-convert-bar .lbl{margin:0}
+.script-convert-bar select{max-width:100%}
+.script-convert-bar .cap{margin:0;line-height:1.5}
+
+/* 模板目标语徽标与筛选条 */
+.tpl-lang-badge{display:inline-block;margin-left:6px;padding:0 6px;border-radius:999px;
+  border:1px solid var(--line);background:var(--surface-muted);
+  font-size:11px;line-height:17px;color:inherit;opacity:.85;white-space:nowrap}
+.tpl-filter-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  margin:6px 0 10px;padding:6px 10px;border:1px solid var(--line);border-radius:8px}
+.tpl-filter-bar .lbl{margin:0}
+.tpl-filter-bar .cap{flex:1 1 auto;margin:0}
+@media(max-width:900px){
+  .lang-pair-bar .lang-select{max-width:none}
+  .tpl-filter-bar .cap{display:none}
+}

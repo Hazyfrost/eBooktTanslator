@@ -13,6 +13,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import languages
+
 DEFAULT_BUILTIN_IDS = {"tpl-academic", "tpl-history", "tpl-physics", "tpl-popular", "tpl-popsci"}
 
 _STOPWORDS = {
@@ -236,6 +238,43 @@ def _merged(tpl: dict) -> dict:
     return merged
 
 
+def _template_target_lang(tpl: dict) -> str:
+    """Resolve a template's declared target language (top-level or nested)."""
+    for key in ("target_lang", "target_language"):
+        v = tpl.get(key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    for container in ("profile", "meta"):
+        sub = tpl.get(container)
+        if isinstance(sub, dict):
+            for key in ("target_lang", "target_language"):
+                v = sub.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+    return ""
+
+
+def _norm_lang(lang: str) -> str:
+    if not lang:
+        return ""
+    try:
+        return languages.normalize_code(lang)
+    except Exception:
+        return lang
+
+
+def _target_lang_matches(tpl: dict, target_lang: str) -> bool:
+    """HARD TARGET-LANGUAGE GATE.
+
+    A template with a non-empty target_lang is eligible only when it matches the
+    requested target_lang. Universal templates (empty target_lang) always pass.
+    """
+    tpl_target = _template_target_lang(tpl)
+    if not tpl_target:
+        return True
+    return _norm_lang(tpl_target) == _norm_lang(target_lang)
+
+
 def _index_learned(tpl: dict, index: SkillIndex) -> None:
     tid = tpl.get("id", "")
     tname = tpl.get("name") or tid
@@ -329,7 +368,12 @@ def _index_manual(tpl: dict, index: SkillIndex) -> None:
     ))
 
 
-def build_skill_index(all_templates: list[dict], exclude_ids: set[str] | None = None) -> SkillIndex:
+def build_skill_index(
+    all_templates: list[dict],
+    exclude_ids: set[str] | None = None,
+    *,
+    target_lang: str = "zh-Hans",
+) -> SkillIndex:
     excluded = set(exclude_ids or ())
     index = SkillIndex()
     for tpl in all_templates or []:
@@ -340,6 +384,9 @@ def build_skill_index(all_templates: list[dict], exclude_ids: set[str] | None = 
         if not is_recall_enabled(tpl):
             continue
         view = _merged(tpl)
+        # HARD TARGET-LANGUAGE GATE: skip templates bound to a different target.
+        if not _target_lang_matches(view, target_lang):
+            continue
         has_learned = isinstance(view.get("learned_profile"), dict) or any(
             view.get(k) for k in (
                 "genre_craft", "universal_craft", "rules", "exemplars",

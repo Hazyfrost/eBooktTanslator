@@ -68,6 +68,77 @@ def now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+# --- UI language (Contract v3 §3.7) -----------------------------------------
+# The outline meta-language stays concise Chinese by default (approved), while
+# entities / proper nouns always keep their original-language form. The
+# parameter is optional and extensible so a future UI i18n layer can pass any
+# BCP-47 tag without touching call sites.
+DEFAULT_UI_LANGUAGE = "zh-Hans"
+
+
+def _ui_language(ui_language: str | None = None) -> str:
+    """Normalise a UI language tag; never raises on unknown/custom tags."""
+    tag = (ui_language or DEFAULT_UI_LANGUAGE).strip() or DEFAULT_UI_LANGUAGE
+    try:
+        return languages.normalize(tag) if hasattr(languages, "normalize") else tag
+    except Exception:
+        return tag
+
+
+def _lang_profile(tag: str | None) -> dict[str, Any]:
+    """Safe profile lookup: zh-Hans / zh-Hant / zh-TW / zh-HK / ko / custom tags."""
+    try:
+        return languages.profile(tag or DEFAULT_UI_LANGUAGE) or {}
+    except Exception:
+        try:
+            return languages.profile("en") or {}
+        except Exception:
+            return {}
+
+
+def _recall_patterns(tag: str | None) -> dict[str, Any]:
+    """Safe recall-pattern lookup with a word-regex fallback (no KeyError)."""
+    try:
+        return languages.recall_patterns(tag or DEFAULT_UI_LANGUAGE) or {}
+    except Exception:
+        return {"word": WORD_RE}
+
+
+def _word_re(tag: str | None):
+    return _recall_patterns(tag).get("word") or WORD_RE
+
+
+def _meta_language_note(ui_language: str | None = None) -> str:
+    """One-line instruction appended to outline system prompts."""
+    tag = _ui_language(ui_language)
+    if tag.lower().startswith("zh"):
+        return "元语言：简体中文，简洁；人名、书名、术语等专有名词保留原文，不译。"
+    return ("Meta-language: concise English; keep entities and proper nouns "
+            "(names, titles, terms) in their original language.")
+
+
+def extract_system(ui_language: str = DEFAULT_UI_LANGUAGE) -> str:
+    return EXTRACT_SYSTEM + "\n" + _meta_language_note(ui_language)
+
+
+def book_system(ui_language: str = DEFAULT_UI_LANGUAGE) -> str:
+    return BOOK_SYSTEM + "\n" + _meta_language_note(ui_language)
+
+
+def opinion_system(ui_language: str = DEFAULT_UI_LANGUAGE) -> str:
+    return OPINION_SYSTEM + "\n" + _meta_language_note(ui_language)
+
+
+def title_system(source_language: str | None = None,
+                 ui_language: str = DEFAULT_UI_LANGUAGE) -> str:
+    """Title-contract system prompt for the book language + UI meta-language."""
+    try:
+        base = languages.title_system(source_language or "en")
+    except Exception:
+        base = TITLE_SYSTEM
+    return base + "\n" + _meta_language_note(ui_language)
+
+
 def params(settings: TranslationSettings) -> dict[str, Any]:
     return {
         "points_per_chapter": max(3, min(8, int(settings.points_per_chapter or 5))),
@@ -144,7 +215,7 @@ def _fallback_chapter(ms: Manuscript, doc: Any, cfg: dict[str, Any]) -> dict[str
     """
     heads = _headings(doc.units)
     title = (doc.title or "").strip() or "（无标题章节）"
-    word_re = languages.recall_patterns(getattr(ms, "source_language", "en"))["word"]
+    word_re = _word_re(getattr(ms, "source_language", None) or "en")
     keywords = {w.lower() for w in word_re.findall(title) if len(w) > 3}
     contract = {
         "scope": title, "questions": [f"本章围绕「{title}」要回答什么？"],
@@ -202,15 +273,17 @@ def _fallback_chapter(ms: Manuscript, doc: Any, cfg: dict[str, Any]) -> dict[str
 
 
 def _extract_block(adapter: Any, contract: dict[str, Any],
-                   block: list[Any]) -> dict[str, Any]:
+                   block: list[Any],
+                   ui_language: str = DEFAULT_UI_LANGUAGE) -> dict[str, Any]:
     src = "\n".join(f"[{u.unit_id}] {u.source_plain()[:600]}" for u in block)[:9000]
-    return _call(adapter, EXTRACT_SYSTEM,
+    return _call(adapter, extract_system(ui_language),
                  f"标题预期卡：{contract}\n\n本章原文片段：\n{src}", "outline_extract")
 
 
 def _chapter_card(ms: Manuscript, doc: Any, adapter: Any,
                   settings: TranslationSettings, cfg: dict[str, Any],
-                  live: bool, block_workers: int = 1) -> dict[str, Any]:
+                  live: bool, block_workers: int = 1,
+                  ui_language: str = DEFAULT_UI_LANGUAGE) -> dict[str, Any]:
     """Analyse one document; safe to run in a worker thread."""
     if not live:
         return _fallback_chapter(ms, doc, cfg)
@@ -219,7 +292,8 @@ def _chapter_card(ms: Manuscript, doc: Any, adapter: Any,
     head_text = "\n".join(heads[:12])
     first = "\n".join(u.source_plain()[:500] for u in units[:2])
     last = "\n".join(u.source_plain()[:400] for u in units[-1:])
-    tc = _call(adapter, languages.title_system(settings.source_language),
+    tc = _call(adapter, title_system(getattr(settings, "source_language", None),
+                                     ui_language),
                f"章节标题：{doc.title}\n小节标题：\n{head_text}\n首段：\n{first}\n末段：\n{last}",
                "outline_title")
     contract = {
@@ -240,9 +314,10 @@ def _chapter_card(ms: Manuscript, doc: Any, adapter: Any,
     if block_workers > 1 and len(blocks) > 1:
         with ThreadPoolExecutor(max_workers=min(block_workers, len(blocks)),
                                 thread_name_prefix="outline-block") as pool:
-            got_blocks = list(pool.map(lambda b: _extract_block(adapter, contract, b), blocks))
+            got_blocks = list(pool.map(
+                lambda b: _extract_block(adapter, contract, b, ui_language), blocks))
     else:
-        got_blocks = [_extract_block(adapter, contract, b) for b in blocks]
+        got_blocks = [_extract_block(adapter, contract, b, ui_language) for b in blocks]
     for got in got_blocks:
         for p in got.get("points", []) if isinstance(got.get("points"), list) else []:
             if not isinstance(p, dict):
@@ -272,8 +347,10 @@ def _chapter_card(ms: Manuscript, doc: Any, adapter: Any,
 
 def build(ms: Manuscript, adapter: Any, settings: TranslationSettings,
           progress: Callable[[str], None] | None = None,
-          cancel: Callable[[], bool] | None = None) -> dict[str, Any]:
+          cancel: Callable[[], bool] | None = None,
+          ui_language: str = DEFAULT_UI_LANGUAGE) -> dict[str, Any]:
     cfg = params(settings)
+    ui_language = _ui_language(ui_language)
     live = getattr(adapter, "name", "") != "mock"
     data = _empty(ms.book_id, settings)
     data["generated_by"] = "model" if live else "fallback"
@@ -295,14 +372,16 @@ def build(ms: Manuscript, adapter: Any, settings: TranslationSettings,
             try:
                 chapters[i] = _chapter_card(
                     ms, doc, adapter, settings, cfg, live,
-                    block_workers=max(1, min(4, configured)) if live else 1)
+                    block_workers=max(1, min(4, configured)) if live else 1,
+                    ui_language=ui_language)
             except Exception:
                 chapters[i] = _fallback_chapter(ms, doc, cfg)
     else:
         done = 0
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="outline") as pool:
             futures = {
-                pool.submit(_chapter_card, ms, doc, adapter, settings, cfg, live, 1): i
+                pool.submit(_chapter_card, ms, doc, adapter, settings, cfg, live, 1,
+                            ui_language): i
                 for i, doc in enumerate(docs)
             }
             for future in as_completed(futures):
@@ -325,7 +404,8 @@ def build(ms: Manuscript, adapter: Any, settings: TranslationSettings,
             f"[{c['doc_id']}] {c['title']}｜要点：" + "；".join(
                 str(p.get("text", ""))[:80] for p in c["points"][:5])
             for c in chapters)[:12000]
-        book = _call(adapter, BOOK_SYSTEM, f"各章卡片：\n{compact}", "outline_book")
+        book = _call(adapter, book_system(ui_language),
+                     f"各章卡片：\n{compact}", "outline_book")
         if book.get("thesis"):
             data["book"] = {
                 "thesis": str(book.get("thesis", ""))[:400],
@@ -440,7 +520,8 @@ def edit(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "version": data["version"], "diff": diff, "outline": data}
 
 
-def opinion(book_id: str, text: str, chapter_id: str, adapter: Any) -> dict[str, Any]:
+def opinion(book_id: str, text: str, chapter_id: str, adapter: Any,
+            ui_language: str = DEFAULT_UI_LANGUAGE) -> dict[str, Any]:
     """Natural-language feedback on the outline -> reviewable patch suggestions."""
     data = load(book_id) or _empty(book_id, TranslationSettings())
     chapter = next((c for c in data.get("chapters", []) if c.get("doc_id") == chapter_id), None)
@@ -452,7 +533,8 @@ def opinion(book_id: str, text: str, chapter_id: str, adapter: Any) -> dict[str,
                     "replacement": text.strip()[:200], "reason": "用户意见（离线模拟）",
                     "evidence_unit_ids": [], "confidence": 0.0, "auto": False}]
     else:
-        got = _call(adapter, OPINION_SYSTEM, f"{ctx}\n\n用户意见：{text[:800]}", "outline_opinion")
+        got = _call(adapter, opinion_system(ui_language),
+                    f"{ctx}\n\n用户意见：{text[:800]}", "outline_opinion")
         patches = []
         for p in got.get("patches", []) if isinstance(got.get("patches"), list) else []:
             if isinstance(p, dict) and p.get("replacement"):

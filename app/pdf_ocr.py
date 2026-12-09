@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from . import config, connections, llm, pdf_vision_ocr, store
+from . import config, connections, llm, pdf_ocr_runtime, pdf_vision_ocr, store
 
 DEFAULT_PDF2EPUB_DIR = Path(
     os.environ.get("ET_PDF2EPUB_DIR") or (Path.home() / "pdf2epub")
@@ -35,6 +35,44 @@ _DOCTOR_CACHE: dict[str, Any] = {}
 
 def is_desktop_supported() -> bool:
     return os.environ.get("ET_MOBILE") != "1"
+
+
+def clear_doctor_cache() -> None:
+    """Drop the cached doctor() payload (Contract v1 §2).
+
+    Called by ``pdf_ocr_runtime`` whenever the saved runtime config changes so
+    the next ``status()`` re-probes Paddle/MinerU instead of serving stale data.
+    """
+    with _LOCK:
+        _DOCTOR_CACHE.clear()
+
+
+def _runtime_config() -> dict[str, str]:
+    """Saved runtime config only (no implicit host auto-scan).
+
+    Auto-discovery is triggered explicitly via ``POST /api/pdf-ocr/runtime/scan``
+    or the UI "自动扫描本机环境" button, so hermetic tests and pure-embedded
+    ``--no-mineru`` degradation never pick up unrelated host directories silently.
+    """
+    try:
+        return pdf_ocr_runtime.load_config()
+    except Exception:
+        return {"paddle_python": "", "mineru_cli": "", "mineru_home": "", "pdf2epub_dir": ""}
+
+
+def _env_path(*keys: str) -> Path | None:
+    for key in keys:
+        val = str(os.environ.get(key, "") or "").strip()
+        if val and Path(val).is_file():
+            return Path(val)
+    return None
+
+
+def _saved_path(cfg: dict[str, str], key: str) -> Path | None:
+    val = str(cfg.get(key) or "").strip()
+    if val and Path(val).is_file():
+        return Path(val)
+    return None
 
 
 def _venv_python(root: Path) -> Path | None:
@@ -114,12 +152,25 @@ def _venv_python_in(base: Path) -> Path | None:
 
 
 def _ocr_python(root: Path) -> Path | None:
-    """Discover a Python interpreter that can ``import paddleocr``."""
-    for key in ("ET_PDF2EPUB_OCR_PYTHON", "IP2E_OCR__PYTHON"):
-        val = str(os.environ.get(key, "") or "").strip()
-        if val and Path(val).is_file():
-            return Path(val)
-    for base in _runtime_dirs(root):
+    """Discover a Python interpreter that can ``import paddleocr`` (Contract v1 §2).
+
+    Priority: env ``ET_PDF2EPUB_OCR_PYTHON`` -> saved ``pdf_ocr_runtime.json``
+    ``paddle_python`` -> embedded ``ocr-venv`` -> auto-scanned valid Paddle
+    Python -> ``sys.executable``.
+    """
+    env_py = _env_path("ET_PDF2EPUB_OCR_PYTHON", "IP2E_OCR__PYTHON")
+    if env_py is not None:
+        return env_py
+    cfg = _runtime_config()
+    saved = _saved_path(cfg, "paddle_python")
+    if saved is not None:
+        return saved
+    bases = ([root] if root is not None else []) + [_embedded_root(), config.DATA_DIR]
+    for base in bases:
+        cand = _venv_python_in(base / "ocr-venv")
+        if cand is not None:
+            return cand
+    for base in _runtime_dirs(root) if root is not None else []:
         cand = _venv_python_in(base / "ocr-venv")
         if cand is not None:
             return cand
@@ -166,18 +217,77 @@ def _probe_paddle(py_exe: Path) -> dict[str, Any] | None:
     return data
 
 
+_MINERU_RELS = ("mineru-venv/bin/mineru", "mineru-venv/Scripts/mineru.exe",
+                "mineru-venv/bin/mineru-kit", "mineru-venv/Scripts/mineru-kit.exe")
+
+
 def _mineru_cli(root: Path) -> Path | None:
-    for key in ("ET_PDF2EPUB_MINERU_CLI", "IP2E_PARSER__CLI"):
-        val = str(os.environ.get(key, "") or "").strip()
-        if val and Path(val).is_file():
-            return Path(val)
-    for base in _runtime_dirs(root):
-        for rel in ("mineru-venv/bin/mineru", "mineru-venv/Scripts/mineru.exe",
-                    "mineru-venv/bin/mineru-kit", "mineru-venv/Scripts/mineru-kit.exe"):
+    """Discover the MinerU CLI (Contract v1 §2).
+
+    Priority: env ``IP2E_PARSER__CLI`` -> saved ``mineru_cli`` -> embedded
+    ``mineru-venv`` -> auto-scanned valid MinerU CLI.
+    """
+    env_cli = _env_path("IP2E_PARSER__CLI", "ET_PDF2EPUB_MINERU_CLI")
+    if env_cli is not None:
+        return env_cli
+    cfg = _runtime_config()
+    saved = _saved_path(cfg, "mineru_cli")
+    if saved is not None:
+        return saved
+    bases = ([root] if root is not None else []) + [_embedded_root(), config.DATA_DIR]
+    for base in bases:
+        for rel in _MINERU_RELS:
+            cand = base / rel
+            if cand.is_file():
+                return cand
+    for base in _runtime_dirs(root) if root is not None else []:
+        for rel in _MINERU_RELS:
             cand = base / rel
             if cand.is_file():
                 return cand
     return None
+
+
+def _mineru_home(root: Path) -> Path | None:
+    """Discover the MinerU model home (Contract v1 §2).
+
+    Priority: env ``IP2E_PARSER__HOME`` -> saved ``mineru_home`` -> embedded
+    ``models/mineru_home`` -> auto-scanned ``models/mineru_home``.
+    """
+    env_home = str(os.environ.get("IP2E_PARSER__HOME", "") or "").strip()
+    if env_home and Path(env_home).is_dir():
+        return Path(env_home)
+    cfg = _runtime_config()
+    saved = str(cfg.get("mineru_home") or "").strip()
+    if saved and Path(saved).is_dir():
+        return Path(saved)
+    bases = ([root] if root is not None else []) + [_embedded_root(), config.DATA_DIR]
+    for base in bases:
+        cand = base / "models" / "mineru_home"
+        if cand.is_dir():
+            return cand
+    for base in _runtime_dirs(root) if root is not None else []:
+        cand = base / "models" / "mineru_home"
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _inject_runtime_env(env: dict[str, str], root: Path | None) -> dict[str, str]:
+    """Inject resolved Paddle/MinerU paths into a pdf2epub subprocess env."""
+    try:
+        ocr_py = _ocr_python(root) if root is not None else None
+        if ocr_py is not None:
+            env["IP2E_OCR__PYTHON"] = str(ocr_py)
+        mineru = _mineru_cli(root) if root is not None else None
+        if mineru is not None:
+            env["IP2E_PARSER__CLI"] = str(mineru)
+        home = _mineru_home(root) if root is not None else None
+        if home is not None:
+            env["IP2E_PARSER__HOME"] = str(home)
+    except Exception:
+        pass
+    return env
 
 
 def _clean_env(root: Path, api_cfg: dict[str, Any] | None = None) -> dict[str, str]:
@@ -237,11 +347,18 @@ def status() -> dict[str, Any]:
     vision_model = conn.get("vision_model") or conn.get("model") or ""
     root = pdf2epub_root()
     src_kind = engine_source()
+    runtime_cfg = pdf_ocr_runtime.load_config()
+    try:
+        base_deps = pdf_ocr_runtime.check_base_deps()
+    except Exception:
+        base_deps = {"ok": False, "missing": []}
     ocr_py = _ocr_python(root) if root is not None else None
     probe = _probe_paddle(ocr_py) if ocr_py is not None else None
     paddle_available = probe is not None
     paddle_device = str(probe.get("device")) if probe else "none"
-    mineru_available = bool(root is not None and _mineru_cli(root) is not None)
+    mineru_path = _mineru_cli(root) if root is not None else None
+    mineru_available = mineru_path is not None
+    mineru_home = _mineru_home(root) if root is not None else None
     if not paddle_available:
         local_label = "未安装 Paddle"
     elif paddle_device == "gpu":
@@ -254,6 +371,12 @@ def status() -> dict[str, Any]:
         "paddle_available": paddle_available,
         "paddle_device": paddle_device,
         "mineru_available": mineru_available,
+        "paddle_python": str(ocr_py) if ocr_py is not None else "",
+        "mineru_cli": str(mineru_path) if mineru_path is not None else "",
+        "mineru_home": str(mineru_home) if mineru_home is not None else "",
+        "runtime": runtime_cfg,
+        "base_deps_ok": bool(base_deps.get("ok")),
+        "missing_base_deps": list(base_deps.get("missing") or []),
         "local_mode_label": local_label,
         "vision_available": True,
         "default_mode": "local_gpu" if (is_desktop_supported() and paddle_available) else "vision",
@@ -524,6 +647,13 @@ def _launch_job(
             env["IP2E_PARSER__CLI"] = str(mineru)
         else:
             no_mineru = True
+        mineru_home = _mineru_home(root)
+        if mineru_home is not None:
+            env["IP2E_PARSER__HOME"] = str(mineru_home)
+    else:
+        # Contract v1 §2: inject resolved runtime paths even when the engine
+        # root is discovered lazily by the subprocess itself.
+        _inject_runtime_env(env, None)
 
     def worker() -> None:
         t0 = time.monotonic()

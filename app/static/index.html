@@ -31,6 +31,7 @@
   }
 </style>
 <link rel="stylesheet" href="/static/style.css"/>
+<link rel="stylesheet" href="/static/pdf_ocr_ui.css"/>
 </head>
 <body>
 <div id="splash" class="splash loading" role="presentation" aria-hidden="true">
@@ -1065,7 +1066,54 @@
   <div class="body" id="viewPdfOcr" hidden>
     <aside class="side">
       <section class="panel">
+        <h2>模型 <button id="btnOcrRefresh" class="mini">刷新自检</button></h2>
+        <div id="ocrEngineStatus" class="conn-detail">正在检查本地 OCR 引擎状态…</div>
+        <div id="ocrRuntimeBox" class="ocr-runtime">
+          <div class="row wrap" style="margin-top:10px">
+            <button id="btnOcrAutoScan" class="btn" type="button">自动扫描本机环境</button>
+          </div>
+          <label class="lbl">Paddle Python 解释器</label>
+          <div class="row">
+            <input id="ocrPaddlePython" type="text" placeholder="例如 C:\Python311\python.exe"/>
+            <button class="mini" type="button" data-ocr-browse="file" data-ocr-target="ocrPaddlePython">浏览</button>
+          </div>
+          <label class="lbl">MinerU CLI 路径</label>
+          <div class="row">
+            <input id="ocrMineruCli" type="text" placeholder="例如 C:\mineru\mineru.exe"/>
+            <button class="mini" type="button" data-ocr-browse="file" data-ocr-target="ocrMineruCli">浏览</button>
+          </div>
+          <label class="lbl">MinerU Home 目录</label>
+          <div class="row">
+            <input id="ocrMineruHome" type="text" placeholder="例如 C:\Users\me\.mineru"/>
+            <button class="mini" type="button" data-ocr-browse="dir" data-ocr-target="ocrMineruHome">浏览</button>
+          </div>
+          <div class="row wrap" style="margin-top:8px">
+            <button id="btnOcrRuntimeSave" class="btn" type="button">保存运行时配置</button>
+          </div>
+          <label class="lbl">一键安装组件</label>
+          <label class="check"><input id="ocrInstallBase" type="checkbox" checked/> 基础依赖（Python / 运行库）</label>
+          <label class="check"><input id="ocrInstallPaddle" type="checkbox" checked/> PaddleOCR 识别引擎</label>
+          <label class="check"><input id="ocrInstallMineru" type="checkbox"/> MinerU 版面解析</label>
+          <label class="lbl">计算设备</label>
+          <select id="ocrInstallDevice">
+            <option value="auto" selected>自动选择</option>
+            <option value="gpu">GPU (CUDA)</option>
+            <option value="cpu">CPU</option>
+          </select>
+          <div class="row wrap" style="margin-top:8px">
+            <button id="btnOcrInstall" class="btn primary" type="button">开始安装 / 修复</button>
+          </div>
+          <progress id="ocrInstallProgress" value="0" max="100" style="width:100%;margin-top:10px"></progress>
+          <pre id="ocrInstallLog" class="hint" style="max-height:180px;overflow:auto;background:var(--surface-muted);padding:10px;border-radius:8px;margin-top:8px;white-space:pre-wrap"></pre>
+        </div>
+      </section>
+    </aside>
+    <main class="main">
+      <section class="panel">
         <h2>扫描 PDF → EPUB</h2>
+        <div id="ocrDropzone" class="ocr-dropzone">
+          <div id="ocrDropLabel">拖拽 PDF 到此处，或点击选择文件</div>
+        </div>
         <label class="lbl">本机 PDF 绝对路径</label>
         <input id="ocrPdfPath" type="text" placeholder="C:\books\scanned.pdf"/>
         <div class="or">或</div>
@@ -1136,12 +1184,6 @@
           <button id="btnOcrCancel" class="btn danger" hidden>取消识别</button>
         </div>
         <div id="ocrOut" class="out"></div>
-      </section>
-    </aside>
-    <main class="main">
-      <section class="panel">
-        <h2>识别引擎与模型继承 <button id="btnOcrRefresh" class="mini">刷新自检</button></h2>
-        <div id="ocrEngineStatus" class="conn-detail">正在检查本地 OCR 引擎状态…</div>
       </section>
       <section class="panel" id="ocrProgressPanel" hidden>
         <h2>当前识别进度 <span id="ocrStageLabel" class="tag">待命</span></h2>
@@ -1354,5 +1396,6 @@
 </div>
 <script src="/static/tips.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/pdf_ocr_ui.js"></script>
 </body>
 </html>

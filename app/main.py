@@ -20,7 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from . import (chinese, ai_review, calibre, config, connections, dictionary as dictionary_mod,
                epub_io, facts, formats, glossary,
                images as image_mod, languages, lexicon, markdown as md,
-               memory as memory_mod, names as names_mod, outline, parallel, pdf_ocr, references,
+               memory as memory_mod, names as names_mod, outline, parallel, pdf_ocr,
+               pdf_ocr_runtime, references,
                report as report_mod, rules, store, studio, studio_queue, system_open,
                templates, termbook, usage as usage_mod, web_book)
 from . import core_terms
@@ -44,6 +45,9 @@ from .schemas import (DEFAULT_CONCURRENCY, ApplyRevisionRequest, CalibreConfigRe
                       TranslationSettings, TranslateRequest, TrialRequest)
 
 app = FastAPI(title="电子书翻译工作台", version="stage1+")
+# Contract v1 §3: PDF OCR runtime management routes (/api/pdf-ocr/runtime*).
+if getattr(pdf_ocr_runtime, "router", None) is not None:
+    app.include_router(pdf_ocr_runtime.router)
 STATIC = Path(__file__).resolve().parent / "static"
 _running: dict[str, bool] = {}
 _trial_running: dict[str, bool] = {}

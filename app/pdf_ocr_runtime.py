@@ -228,8 +228,6 @@ def _pdf2epub_roots() -> list[Path]:
         config.BASE_DIR.parent / "pdf2epub",
         Path.home() / "pdf2epub",
         Path.home() / ".local" / "share" / "pdf2epub",
-        Path.home() / "Documents" / "***REMOVED***" / "default-workspace" / "pdf2epub",
-        Path.home() / "Documents" / "***REMOVED***" / "default-workspace" / "pdfRecognition",
     ]
     seen, out = set(), []
     for r in roots:

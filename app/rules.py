@@ -90,6 +90,12 @@ TITLE_HINT_RE = re.compile(
     r"letter|speech|manifesto|report|edition|translation)",
     re.IGNORECASE,
 )
+# Cross-reference openers: "[see Chapter Two]", "[cf. §3]", "[ch. 4]", "[p. 42]".
+# These are prose pointers, never original-title glosses.
+CROSS_REF_RE = re.compile(
+    r"^(?:see|cf\.|cf|§|ch\.|ch|chapter|vol\.|vol|note|p\.|pp\.)\b",
+    re.IGNORECASE,
+)
 
 
 def _is_citation_gloss(body: str, source: str, lang: str = "en") -> bool:
@@ -97,7 +103,8 @@ def _is_citation_gloss(body: str, source: str, lang: str = "en") -> bool:
 
     True when the bracket body is short (a title or a quoted phrase rather than
     copied prose), or when the source itself presents that text as a title or a
-    quotation. Long verbatim prose brackets are never exempted.
+    quotation. Long verbatim prose brackets are never exempted. Cross-references
+    ("see Chapter Two", "cf. §3", "p. 42") are never exempted.
     """
     text = (body or "").strip()
     if not text:
@@ -106,6 +113,11 @@ def _is_citation_gloss(body: str, source: str, lang: str = "en") -> bool:
         return False
     if any(ch in text for ch in QUOTE_CHARS):
         return True
+    # Cross-references ("[see Chapter Two]", "[cf. §3]", "[p. 42]") are prose
+    # pointers, not original titles: TITLE_HINT_RE would otherwise exempt them
+    # just because they contain "chapter"/"note"/"vol.".
+    if CROSS_REF_RE.match(text):
+        return False
     if TITLE_HINT_RE.search(text):
         return True
     # The source marks the same text as a title/quote (e.g. *Le Capital*).

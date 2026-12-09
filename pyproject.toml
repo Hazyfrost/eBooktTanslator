@@ -1,6 +1,6 @@
 [project]
 name = "ebook-translator"
-version = "0.3.0"
+version = "0.1.1"
 description = "Local ebook translation workbench: en/fr/de to Simplified Chinese, five native formats, text-PDF quality gate and optional Calibre-derived MOBI/AZW3 output"
 requires-python = ">=3.11"
 dependencies = [

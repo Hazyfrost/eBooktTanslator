@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 OUT = ROOT / "release"
 NAME = f"ebook-translator-{VERSION}"
 DEST = OUT / NAME
@@ -77,7 +77,7 @@ def write_install_bat(path: Path) -> None:
 
 def write_readme(path: Path) -> None:
     path.write_text(
-        "电子书翻译台 0.1.1 发布说明\n"
+        "电子书翻译台 0.1.2 发布说明\n"
         "==============================\n\n"
         "双击运行「电子书翻译台.exe」即可。\n\n"
         "首次使用\n"

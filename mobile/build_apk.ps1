@@ -13,6 +13,6 @@ $env:ANDROID_SDK_ROOT = $Sdk
   -p (Join-Path $PSScriptRoot ".") :app:assembleDebug --no-daemon "-PtargetAbi=$Abi"
 if ($LASTEXITCODE -ne 0) { throw "Gradle failed" }
 $suffix = if ($Abi -eq "arm64-v8a") { "arm64" } else { "x86_64" }
-$out = Join-Path $Root "release\ebook-translator-offline-$suffix-0.1.1.apk"
+$out = Join-Path $Root "release\ebook-translator-offline-$suffix-0.1.2.apk"
 Copy-Item (Join-Path $PSScriptRoot "app\build\outputs\apk\debug\app-debug.apk") $out -Force
 Write-Host "APK:" $out

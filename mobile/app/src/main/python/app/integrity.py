@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from . import languages
+
 
 # ---------------------------------------------------------------------------
 # Error hierarchy
@@ -411,10 +413,17 @@ class StreamFrameBuffer:
 _NUMBER_MARKER_RE = re.compile(r"⟦\d+⟧")
 _TP_MARKER_RE = re.compile(r"⟪[TP]:.*?⟫", re.DOTALL)
 
+# Script detection regexes. ``_CJK_RE`` is retained for backward compatibility
+# with callers that still expect a combined CJK class.
 _CJK_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
 )
-_LATIN_RE = re.compile(r"[A-Za-z]")
+_HAN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
+_LATIN_RE = re.compile(r"[A-Za-z\u00c0-\u024f]")
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_ARABIC_RE = re.compile(r"[\u0600-\u06ff\u0750-\u077f\ufb50-\ufdff\ufe70-\ufeff]")
 
 _REFUSAL_VERBS = (
     "cannot",
@@ -505,15 +514,48 @@ def non_ws_len(text: str) -> int:
     return sum(1 for ch in stripped if not ch.isspace())
 
 
-def script_density_class(text: str) -> str:
-    """Return ``"cjk"`` if CJK characters dominate, else ``"latin"``."""
+def _script_counts(text: str) -> dict[str, int]:
+    """Count characters per script class."""
+    return {
+        "han": len(_HAN_RE.findall(text)),
+        "ja": len(_KANA_RE.findall(text)),
+        "ko": len(_HANGUL_RE.findall(text)),
+        "latin": len(_LATIN_RE.findall(text)),
+        "cyrillic": len(_CYRILLIC_RE.findall(text)),
+        "arabic": len(_ARABIC_RE.findall(text)),
+    }
+
+
+def script_density_class(text: str, lang: str = "") -> str:
+    """Return the dominant script class of ``text``.
+
+    Returns one of ``"han"``, ``"ja"``, ``"ko"``, ``"latin"``, ``"cyrillic"``,
+    ``"arabic"``, or ``"other"``.
+
+    Backward compatibility: when ``lang`` is empty and the dominant script is
+    Han/Kana/Hangul, the legacy ``"cjk"`` label is returned so existing callers
+    and tests that compare against ``"cjk"`` keep working. When ``lang`` is
+    supplied (or when the dominant script is non-CJK), the precise class is
+    returned.
+    """
     if not text:
         return "latin"
-    cjk = len(_CJK_RE.findall(text))
-    latin = len(_LATIN_RE.findall(text))
-    if cjk == 0 and latin == 0:
-        return "latin"
-    return "cjk" if cjk >= latin else "latin"
+
+    counts = _script_counts(text)
+    total = sum(counts.values())
+    if total == 0:
+        return "other"
+
+    # Dominant script by count.
+    dominant = max(counts, key=lambda k: counts[k])
+    if counts[dominant] == 0:
+        return "other"
+
+    # Legacy compatibility: no explicit lang -> collapse CJK scripts to "cjk".
+    if not lang and dominant in ("han", "ja", "ko"):
+        return "cjk"
+
+    return dominant
 
 
 def _contains_any(haystack: str, needles: tuple[str, ...]) -> str:
@@ -564,29 +606,60 @@ def detect_soft_refusal(
     return False, ""
 
 
+def _char_ratio_vs_en(code: str, *, target: bool) -> float:
+    """Look up ``char_ratio_vs_en`` for a language code, with safe fallback."""
+    try:
+        if target:
+            prof = languages.target_profile(code)
+        else:
+            prof = languages.profile(code)
+        ratio = prof.get("char_ratio_vs_en")
+        if isinstance(ratio, (int, float)) and ratio > 0:
+            return float(ratio)
+    except Exception:
+        pass
+    return 1.0
+
+
 def check_length_ratio(
     source: str,
     translation: str,
     source_lang: str = "en",
-    target_lang: str = "zh-CN",
+    target_lang: str = "zh-Hans",
 ) -> tuple[bool, str, dict[str, Any]]:
     """Check translation length ratio with density awareness.
 
     Returns ``(ok, reason, details)``. Skips very short sources (``src_nws < 30``).
 
-    Bounds are calibrated by ``(src_script, tr_script)`` and ``src_nws`` so that
-    normal annotated (``⟪T:...⟫``/``⟪P:...⟫``) and multi-slot Markdown
-    translations are never false-positived, while severe omission/truncation and
-    extreme editorial hallucination are still flagged.
+    The expected ratio is computed dynamically from the per-language
+    ``char_ratio_vs_en`` values::
+
+        exp = tgt_ratio / max(src_ratio, 0.25)
+
+    Bounds are calibrated around ``exp`` so that legitimate expansions and
+    contractions (e.g. ``zh->en`` ~1.82x, ``en->ja`` ~0.65x, ``fr->de`` ~0.97x,
+    ``zh-Hans<->zh-TW`` ~1.0x) pass cleanly, while severe omission/truncation
+    and extreme editorial hallucination are still flagged. Existing
+    ``latin -> zh-Hans`` expectations are preserved.
     """
     src_nws = non_ws_len(source)
     tr_nws = non_ws_len(translation)
 
+    # Normalize language codes (legacy "zh-CN" -> "zh-Hans", aliases, etc.).
+    try:
+        src_code = languages.normalize_code(source_lang) if source_lang else "en"
+    except Exception:
+        src_code = source_lang or "en"
+    try:
+        tgt_code = languages.normalize_code(target_lang) if target_lang else "zh-Hans"
+    except Exception:
+        tgt_code = target_lang or "zh-Hans"
+
     details: dict[str, Any] = {
         "src_nws": src_nws,
         "tr_nws": tr_nws,
-        "source_lang": source_lang,
-        "target_lang": target_lang,
+        "source_lang": src_code,
+        "target_lang": tgt_code,
     }
 
     if src_nws < 30:
@@ -602,23 +675,43 @@ def check_length_ratio(
     ratio = tr_nws / src_nws
     details["ratio"] = ratio
 
-    src_class = script_density_class(source)
-    tr_class = script_density_class(translation)
+    src_class = script_density_class(source, lang=src_code)
+    tr_class = script_density_class(translation, lang=tgt_code)
     details["src_script"] = src_class
     details["tr_script"] = tr_class
 
-    # Expected ratio depends on script pair and source length. CJK is denser
-    # than Latin, so latin->cjk legitimately expands; short units expand more
-    # due to annotation/multi-slot overhead.
-    if src_class == "latin" and tr_class == "cjk":
+    # Dynamic expected ratio from per-language char_ratio_vs_en values.
+    src_ratio = _char_ratio_vs_en(src_code, target=False)
+    tgt_ratio = _char_ratio_vs_en(tgt_code, target=True)
+    exp = tgt_ratio / max(src_ratio, 0.25)
+    details["expected_ratio"] = exp
+
+    # Calibrate bounds around ``exp``. The lower bound guards against severe
+    # omission/truncation; the upper bound guards against extreme editorial
+    # hallucination. Short units expand more due to annotation/multi-slot
+    # overhead, so widen the upper bound for short sources.
+    low = exp * 0.30
+    high = exp * 2.6 if src_nws < 100 else exp * 2.0
+
+    # Preserve legacy latin -> zh-Hans behavior expected by verify_integrity.py.
+    # For latin -> zh-Hans, exp ~ 1.82; legacy bounds were low=0.10, high=3.2/2.4.
+    if src_class == "latin" and tgt_code in ("zh-Hans", "zh-Hant", "zh-TW", "zh-HK"):
         low = 0.10
         high = 3.2 if src_nws < 100 else 2.4
-    elif src_class == "cjk" and tr_class == "cjk":
+    # Preserve legacy cjk -> cjk behavior (e.g. zh-Hans <-> zh-TW).
+    elif src_class in ("cjk", "han", "ja", "ko") and tr_class in ("cjk", "han", "ja", "ko"):
         low = 0.25
         high = 3.2 if src_nws < 100 else 2.5
-    else:  # latin -> latin or cjk -> latin
+    # Preserve legacy cjk -> latin behavior (e.g. zh -> en).
+    elif src_class in ("cjk", "han", "ja", "ko") and tr_class == "latin":
         low = 0.25
         high = 4.0
+
+    # Ensure the bounds are never inverted or absurdly tight.
+    if low <= 0:
+        low = 0.05
+    if high <= low:
+        high = low * 2.0
 
     details["low"] = low
     details["high"] = high
@@ -635,7 +728,7 @@ def validate_translation_integrity(
     source: str,
     translation: str,
     source_lang: str = "en",
-    target_lang: str = "zh-CN",
+    target_lang: str = "zh-Hans",
 ) -> tuple[str, list[dict[str, Any]]]:
     """Validate a translation and return ``(cleaned_translation, warnings)``.
 

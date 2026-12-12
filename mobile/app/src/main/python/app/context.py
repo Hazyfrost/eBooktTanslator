@@ -164,7 +164,7 @@ def context_bundle(ms: Manuscript, unit: Unit, items: list[Any],
     # Global translation memory: exact repeated paragraphs are shown as a
     # reference only. The book glossary and the source still win.
     try:
-        mem_rows = memory.lookup(unit.source_plain())
+        mem_rows = memory.lookup(unit.source_plain(), target_lang=getattr(settings, "target_language", "zh-Hans"))
     except Exception:
         mem_rows = []
     if mem_rows:

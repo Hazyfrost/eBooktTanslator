@@ -84,6 +84,31 @@ def unit_snippets(ms: Manuscript, report: dict[str, Any],
     return out
 
 
+def _resolve_target_lang(ms: Manuscript, target_lang: str | None) -> str:
+    """Resolve the target language: arg -> ms -> stored settings -> zh-Hans."""
+    if target_lang:
+        return languages.normalize_code(target_lang)
+    attr = getattr(ms, "target_language", None)
+    if attr:
+        return languages.normalize_code(attr)
+    try:
+        from . import store
+        settings = store.load_settings(ms.book_id)
+        stored = getattr(settings, "target_language", None)
+        if stored:
+            return languages.normalize_code(stored)
+    except Exception:
+        pass
+    return "zh-Hans"
+
+
+def _negation_pattern(lang: str, target_lang: str):
+    """Pick the negation regex appropriate for the target language."""
+    if languages.is_chinese_variant(target_lang):
+        return languages.negation_zh_pattern(lang)
+    return languages.negation_pattern(target_lang)
+
+
 def run_checks(ms: Manuscript, items: list[Any],
                build_report: dict[str, Any] | None = None,
                verify_report: dict[str, Any] | None = None,
@@ -91,7 +116,8 @@ def run_checks(ms: Manuscript, items: list[Any],
                images: list[dict[str, Any]] | None = None,
                outline_data: dict[str, Any] | None = None,
                facts_data: dict[str, Any] | None = None,
-               translator_notes: dict[str, str] | None = None) -> dict[str, Any]:
+               translator_notes: dict[str, str] | None = None,
+               target_lang: str | None = None) -> dict[str, Any]:
     build_report = build_report or {}
     verify_report = verify_report or {}
     if images is None:
@@ -101,8 +127,10 @@ def run_checks(ms: Manuscript, items: list[Any],
         except Exception:
             images = []
     lang = languages.normalize_code(getattr(ms, "source_language", "en"))
+    tgt_lang = _resolve_target_lang(ms, target_lang)
+    tgt_is_chinese = languages.is_chinese_variant(tgt_lang)
     neg_src = languages.negation_pattern(lang)
-    neg_zh = languages.negation_zh_pattern(lang)
+    neg_tgt = _negation_pattern(lang, tgt_lang)
     units = ms.all_units()
     ids = [u.unit_id for u in units]
     missing = [u.unit_id for u in units
@@ -140,38 +168,44 @@ def run_checks(ms: Manuscript, items: list[Any],
                 break
             seen.add(key)
         src_nums = languages.numbers(u.source_plain(), lang)
-        dst_nums = languages.numbers(plain, "zh-Hans")
+        dst_nums = languages.numbers(plain, tgt_lang)
         if src_nums and not src_nums.issubset(dst_nums):
             number_mismatch.append(u.unit_id)
-        if neg_src.search(u.source_plain()) and not neg_zh.search(plain):
+        if neg_src.search(u.source_plain()) and not neg_tgt.search(plain):
             negation_suspects.append(u.unit_id)
         allowed = allowed_global + list(u.annotated_names or []) + [
             str(t.get("source", "")) for t in (u.terms_used or []) if isinstance(t, dict)]
         if untranslated_brackets(u.source_plain(), plain,
-                                 [a for a in allowed if a], lang):
+                                 [a for a in allowed if a], lang,
+                                 target_lang=tgt_lang):
             bracket_residues.append(u.unit_id)
         spans = untranslated_spans(u.source_plain(), plain,
-                                  [a for a in allowed if a], lang)
+                                  [a for a in allowed if a], lang,
+                                  target_lang=tgt_lang)
         if spans:
             untranslated_blocks.append({"unit_id": u.unit_id, "excerpt": spans[0]})
         shapes = bracket_shape_issues(u.source_plain(), plain)
         if shapes:
             bracket_shape.append({"unit_id": u.unit_id, "issues": shapes})
-        risk_words = [w for w in LOCALE_RISK_WORDS if w in plain.lower()]
-        if risk_words:
-            locale_risks.append({"unit_id": u.unit_id, "words": risk_words[:5]})
-        if (SIMILE_SRC_RE.search(u.source_plain())
-                and not SIMILE_ZH_RE.search(plain)):
-            rhetoric_hints.append({"unit_id": u.unit_id,
-                                   "kind": "simile_marker_missing"})
-        if RHETORICAL_Q_RE.search(u.source_plain()) and not QUESTION_ZH_RE.search(plain):
-            emotion_tone_hints.append({"unit_id": u.unit_id,
-                                       "kind": "rhetorical_question_flattened"})
-        if EXHORTATION_RE.search(u.source_plain()) and not EXHORTATION_ZH_RE.search(plain):
-            emotion_tone_hints.append({"unit_id": u.unit_id,
-                                       "kind": "exhortation_softened"})
-        for hint in foreign.qa_hints(u.source_plain(), plain, lang):
-            foreign_language_hints.append({"unit_id": u.unit_id, **hint})
+        if tgt_is_chinese:
+            risk_words = [w for w in LOCALE_RISK_WORDS if w in plain.lower()]
+            if risk_words:
+                locale_risks.append({"unit_id": u.unit_id, "words": risk_words[:5]})
+        if lang == "en" and tgt_is_chinese:
+            if (SIMILE_SRC_RE.search(u.source_plain())
+                    and not SIMILE_ZH_RE.search(plain)):
+                rhetoric_hints.append({"unit_id": u.unit_id,
+                                       "kind": "simile_marker_missing"})
+            if RHETORICAL_Q_RE.search(u.source_plain()) and not QUESTION_ZH_RE.search(plain):
+                emotion_tone_hints.append({"unit_id": u.unit_id,
+                                           "kind": "rhetorical_question_flattened"})
+            if EXHORTATION_RE.search(u.source_plain()) and not EXHORTATION_ZH_RE.search(plain):
+                emotion_tone_hints.append({"unit_id": u.unit_id,
+                                           "kind": "exhortation_softened"})
+        if not languages.is_chinese_script_pair(lang, tgt_lang):
+            for hint in foreign.qa_hints(u.source_plain(), plain, lang,
+                                         target_lang=tgt_lang):
+                foreign_language_hints.append({"unit_id": u.unit_id, **hint})
 
     terms = consistency_report(ms, items, lang)
     coverage = term_coverage(ms, items, lang)

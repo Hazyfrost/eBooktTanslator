@@ -2139,7 +2139,7 @@ class Pipeline:
         rev = {
             "revision_id": datetime.now().strftime("%Y%m%d-%H%M%S-%f"),
             "created_at": datetime.now().isoformat(timespec="seconds"),
-            "feedback": fb.model_dump(),
+            "feedback": fb.dict(),
             "located_unit": unit.unit_id,
             "target_count": len(targets),
             "proposal_count": len(proposals),
@@ -2223,7 +2223,7 @@ class Pipeline:
         rev = {
             "revision_id": datetime.now().strftime("%Y%m%d-%H%M%S-%f"),
             "created_at": datetime.now().isoformat(timespec="seconds"),
-            "feedback": fb.model_dump(),
+            "feedback": fb.dict(),
             "located_unit": located,
             "target_count": len(targets),
             "proposal_count": len(proposals),

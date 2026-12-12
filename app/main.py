@@ -285,7 +285,7 @@ def get_connection() -> dict[str, Any]:
 
 @app.post("/api/connection")
 def set_connection(payload: ConnectionPayload) -> dict[str, Any]:
-    connections.save(payload.model_dump())
+    connections.save(payload.dict())
     return {"ok": True, "config": connections.public_config(), "status": connections.status()}
 
 
@@ -620,7 +620,7 @@ def markdown_preview(book_id: str, offset: int = 0, limit: int = 100000,
 
 @app.get("/api/books/{book_id}/settings")
 def get_settings(book_id: str) -> dict[str, Any]:
-    return {"settings": store.load_settings(book_id).model_dump(),
+    return {"settings": store.load_settings(book_id).dict(),
             "llm": connections.status()}
 
 
@@ -664,8 +664,8 @@ def set_settings(book_id: str, settings: TranslationSettings,
     saved: dict[str, Any] = {}
     if record and settings.custom_instructions.strip():
         saved = templates.record_requirement(settings.custom_instructions, book_id,
-                                             settings=settings.model_dump())
-    return {"ok": True, "settings": settings.model_dump(),
+                                             settings=settings.dict())
+    return {"ok": True, "settings": settings.dict(),
             "source_language": code, "requirement_history": saved}
 
 
@@ -1308,6 +1308,17 @@ def apply_ai_review(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.post("/api/books/{book_id}/ai-review/apply-batch")
+def apply_ai_review_batch(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        items = payload.get("items")
+        if not isinstance(items, list):
+            raise ValueError("items 必须是数组")
+        return ai_review.apply_issue_batch(book_id, items)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 # ---------- feedback / export / re-import ----------
 
 @app.post("/api/books/{book_id}/feedback")
@@ -1507,7 +1518,7 @@ def get_outline(book_id: str) -> dict[str, Any]:
 @app.post("/api/books/{book_id}/outline")
 def edit_outline(book_id: str, req: OutlineEditRequest) -> dict[str, Any]:
     _pipe(book_id)
-    return outline.edit(book_id, req.model_dump())
+    return outline.edit(book_id, req.dict())
 
 
 @app.post("/api/books/{book_id}/outline/opinion")
@@ -1590,7 +1601,7 @@ def get_termbook(book_id: str) -> dict[str, Any]:
 @app.post("/api/books/{book_id}/termbook")
 def edit_termbook(book_id: str, req: TermbookEditRequest) -> dict[str, Any]:
     p = _pipe(book_id)
-    result = termbook.set_items(book_id, p.ms, req.model_dump())
+    result = termbook.set_items(book_id, p.ms, req.dict())
     result["termbook"] = termbook.public(book_id)
     return result
 
@@ -1708,7 +1719,7 @@ def reorder_templates(payload: dict[str, Any]) -> dict[str, Any]:
 @app.post("/api/templates")
 def save_template(req: TemplateSaveRequest) -> dict[str, Any]:
     try:
-        return templates.save_template(req.model_dump())
+        return templates.save_template(req.dict())
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1765,7 +1776,7 @@ def bind_book_template(book_id: str, req: TemplateBindRequest) -> dict[str, Any]
         settings = store.load_settings(book_id)
         templates.apply_fields(settings, result["template"]["fields"])
         store.save_settings(book_id, settings)
-        result["settings"] = settings.model_dump()
+        result["settings"] = settings.dict()
     result["template_text"] = templates.prompt_text(result.get("template"))
     return {"ok": True, **result, "book_title": p.ms.title}
 
@@ -1808,7 +1819,7 @@ def pin_template_draft(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
 def save_requirement(req: RequirementSaveRequest) -> dict[str, Any]:
     settings: dict[str, Any] = {}
     if req.book_id and store.p_settings(req.book_id).exists():
-        settings = store.load_settings(req.book_id).model_dump()
+        settings = store.load_settings(req.book_id).dict()
     return templates.record_requirement(req.text, req.book_id, req.title, settings)
 
 
@@ -1857,7 +1868,7 @@ def learn_reference(ref_id: str, req: ReferenceLearnRequest) -> dict[str, Any]:
 
 @app.post("/api/references/{ref_id}")
 def update_reference(ref_id: str, req: ReferenceUpdateRequest) -> dict[str, Any]:
-    payload = {k: v for k, v in req.model_dump().items() if v is not None}
+    payload = {k: v for k, v in req.dict().items() if v is not None}
     try:
         return references.update(ref_id, payload)
     except ValueError as exc:

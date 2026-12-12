@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import unquote
 
-from . import connections, epub_io, formats, llm, speed, store, usage
+from . import connections, epub_io, formats, languages, llm, speed, store, usage
 from .llm import LLMCancelled, LLMQuotaError
 from .glossary import entries as glossary_entries, format_for_prompt
 from .manuscript import Manuscript
@@ -48,15 +48,15 @@ IMAGE_SYSTEM = """你正在为一本英文学术／专业著作处理插图。�
 【输出格式】严格 JSON：{"has_text": true/false, "original_text": "...", "translation": "...", "note": "..."}"""
 
 
-def image_system(lang: str = "en") -> str:
+def image_system(lang: str = "en", target_lang: str = "zh-Hans") -> str:
     """Vision prompt follows the book's source language (en / fr / de)."""
-    from . import languages
     p = languages.profile(lang)
+    tp = languages.target_profile(target_lang)
     return (f"你正在为一本{p['label']}学术／专业著作处理插图。图片中可能有图表标签、坐标轴名称、图例或说明文字。\n"
             "只输出 JSON 对象，不要输出 JSON 以外的内容。\n\n【任务】\n"
             f"1. 识别图片内出现的{p['label']}（或其他拉丁字母）文字，按阅读顺序逐行抄录到 original_text；"
             "不要猜测看不清的字，看不清的用 [?] 标记；变音符号、复合词与名词大写须照原样保留。\n"
-            "2. 把上述文字译为简体中文，写入 translation；直译优先，术语、数字、单位、编号、引用标记必须原样保留，"
+            f"2. 把上述文字译为{tp['name_zh']}（{tp['native_name']} / {tp['bcp47']}），写入 translation；直译优先，术语、数字、单位、编号、引用标记必须原样保留，"
             "不得增删原文没有的内容，不得把图表内容改写成解释性说明。\n"
             "3. 若图片内没有可译文字（纯照片、纯线条图），has_text 设为 false，original_text 与 translation 均为空字符串。\n"
             "4. 有把握的学科术语优先采用用户术语表中的锁定译法；不确定的词不要臆造译名，可在 note 中说明。\n\n"
@@ -395,7 +395,9 @@ def edit(book_id: str, image_id: str, original_text: str, translation: str, note
     return {"ok": False, "error": "图片不存在"}
 
 
-def _prompt(record: dict[str, Any], settings: TranslationSettings, glossary_text: str) -> str:
+def _prompt(record: dict[str, Any], settings: TranslationSettings, glossary_text: str,
+            target_lang: str = "zh-Hans") -> str:
+    tp = languages.target_profile(target_lang)
     context = "\n".join(x for x in [
         f"图片文件：{record['filename']}",
         f"图注（正文文字，供理解用，不需要再翻译）：{record.get('caption') or '（无）'}",
@@ -405,7 +407,7 @@ def _prompt(record: dict[str, Any], settings: TranslationSettings, glossary_text
         f"【术语表（用户锁定项优先）】\n{glossary_text or '（无锁定术语）'}",
         f"【用户本次附加要求】{settings.custom_instructions or '（无）'}",
         f"<IMAGE_CONTEXT>\n{context}\n</IMAGE_CONTEXT>",
-        "请识别上附图片中的文字并按系统规则输出 JSON。",
+        f"请识别上附图片中的文字，并按系统规则译为{tp['name_zh']}（{tp['native_name']} / {tp['bcp47']}）后输出 JSON。",
     ])
 
 
@@ -517,9 +519,11 @@ def translate_selected(book_id: str, image_ids: list[str] | None = None, force: 
             continue
         req_started = time.monotonic()
         try:
-            result = adapter.complete_vision(image_system(settings.source_language),
-                                            _prompt(r, settings, glossary_text),
-                                             data, r["mime"], "image")
+            _tgt = getattr(settings, "target_language", None) or "zh-Hans"
+            result = adapter.complete_vision(
+                image_system(settings.source_language, target_lang=_tgt),
+                _prompt(r, settings, glossary_text, target_lang=_tgt),
+                data, r["mime"], "image")
             recorder.add_request(result)
             payload = result.payload
             has_text = bool(payload.get("has_text", True))

@@ -15,10 +15,10 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
-from . import footnotes, glossary, rules, speed, store
+from . import footnotes, glossary, languages, rules, speed, store
 from .manuscript import MARKER_RE
 
-SYSTEM = """你是专业书籍的中文审校编辑。你会收到一本书若干段落的原文与当前译文。
+SYSTEM = """你是专业书籍的审校编辑。你会收到一本书若干段落的原文与当前译文。
 请通读这批内容，只报告能够由文本证据支持的问题，重点检查：
 1. 逻辑谬误、自相矛盾、因果/条件/让步关系错误；
 2. 否定、范围、指代（他/她/它/这/那）错误；
@@ -28,8 +28,8 @@ SYSTEM = """你是专业书籍的中文审校编辑。你会收到一本书若�
 不要重写全文，不要提出纯风格偏好，不要虚构原文没有的内容。
 输入中 `<CONTEXT_ONLY>` 区块仅为上一批末尾只读上下文，用于判断跨段指代，不要为 `<CONTEXT_ONLY>` 内的段落报告问题。
 只输出 JSON，不要 Markdown：
-{"issues":[{"unit_id":"...","type":"logic|contradiction|reference|negation|term|typo|omission|other","severity":"high|medium|low","confidence":"high|medium|low","quote":"原文或译文中的短引文","problem":"问题说明","suggestion":"具体修改建议","replacement":"该段修改后的完整中文译文"}]}
-replacement 必须是该 unit 的完整中文译文，不是只给一句意见；若该 unit 的原文/译文带有 `⟦数字⟧` 槽位标记，replacement 必须按原顺序完整保留全部 `⟦数字⟧` 标记；如果无法给出完整译文则留空。
+{"issues":[{"unit_id":"...","type":"logic|contradiction|reference|negation|term|typo|omission|other","severity":"high|medium|low","confidence":"high|medium|low","quote":"原文或译文中的短引文","problem":"问题说明","suggestion":"具体修改建议","replacement":"该段修改后的完整译文"}]}
+replacement 必须是该 unit 的完整译文，不是只给一��意见；若该 unit 的原文/译文带有 `⟦数字⟧` 槽位标记，replacement 必须按原顺序完整保留全部 `⟦数字⟧` 标记；如果无法给出完整译文则留空。
 confidence 表示你对“这条问题和 replacement 正确”的把握：只有证据明确、可直接替换时才用 high；需要判断或可能改变作者原意时用 medium/low。
 没有发现问题时输出 {"issues":[]}。每条引文必须是输入中真实出现的文字。"""
 
@@ -165,10 +165,33 @@ def _chunk_hash(units: list[Any], glossary_text: str = "") -> str:
     return h.hexdigest()[:20]
 
 
+def _resolve_target_lang(ms: Any = None, settings: Any = None,
+                         target_lang: str | None = None) -> str:
+    """Contract v2 §2.5: target language comes from the project, not a literal."""
+    if target_lang:
+        return languages.normalize_code(target_lang)
+    for holder in (ms, settings):
+        value = getattr(holder, "target_language", None) if holder is not None else None
+        if value:
+            return languages.normalize_code(str(value))
+    return languages.DEFAULT_TARGET
+
+
+def _system_prompt(target_lang: str = "zh-Hans") -> str:
+    """Review system prompt with the target language injected dynamically."""
+    tp = languages.target_profile(target_lang)
+    head = (f"你是专业书籍的{tp['name_zh']}审校编辑。你会收到一本书若干段落的原文与当前译文。\n"
+            f"Target output language: {tp['native_name']} ({tp['bcp47']})\n")
+    return head + SYSTEM.split("\n", 1)[1]
+
+
 def _prompt(book_id: str, units: list[Any], part: int, parts: int,
             glossary_text: str = "",
-            prev_context: list[Any] | None = None) -> str:
-    lines = [f"以下为全书第 {part}/{parts} 批。请逐段审阅。"]
+            prev_context: list[Any] | None = None,
+            target_lang: str = "zh-Hans") -> str:
+    tp = languages.target_profile(target_lang)
+    lines = [f"以下为全书第 {part}/{parts} 批。请逐段审阅。",
+             f"Target output language: {tp['native_name']} ({tp['bcp47']})"]
     if glossary_text:
         lines.append("【本批适用的全书锁定术语（只读参考；若译文未采用对应锁定译名请报告 term 问题）】\n"
                      + glossary_text)
@@ -197,13 +220,16 @@ def _prompt(book_id: str, units: list[Any], part: int, parts: int,
 _MANUAL_TYPES = {"logic", "contradiction", "reference", "negation"}
 
 
-def _reliable(issue_type: str, replacement: str, confidence: str) -> bool:
+def _reliable(issue_type: str, replacement: str, confidence: str,
+              target_lang: str = "zh-Hans") -> bool:
     """Clear, mechanical fixes may be auto-accepted; semantic judgement stays manual."""
     if not str(replacement or "").strip() or str(confidence or "") == "low":
         return False
     if issue_type in _MANUAL_TYPES:
         return False
-    return bool(re.search(r"[\u3400-\u9fff]", str(replacement)))
+    # Contract v2 §2.5: script gate follows the project's target language
+    # instead of a hard-coded Han check.
+    return bool(languages.detect_script_match(str(replacement), target_lang))
 
 
 def _confidence(issue_type: str, replacement: str) -> str:
@@ -356,10 +382,12 @@ def _work(book_id: str, event: threading.Event, resume: bool = False) -> None:
                 return [dict(x) for x in cached if isinstance(x, dict)]
             req_started = time.monotonic()
             try:
+                target_lang = _resolve_target_lang(ms=pipe.ms, settings=pipe.settings)
                 reply = pipe.adapter.complete(
-                    SYSTEM,
+                    _system_prompt(target_lang),
                     _prompt(book_id, chunk, index, total,
-                            glossary_text=g_text, prev_context=prev_ctx),
+                            glossary_text=g_text, prev_context=prev_ctx,
+                            target_lang=target_lang),
                     "review",
                     timeout=150)
                 with rec_lock:
@@ -578,8 +606,30 @@ def apply_issue(book_id: str, issue_id: str, text: str,
         if not replacement:
             raise ValueError("AI 没有给出可用的替换译文，请使用人工修改")
         issue["replacement"] = replacement
-    if mode == "adopt" and not _HAN.search(replacement):
-        raise ValueError("AI 返回的替换译文不是中文，已拒绝写入；请重试或使用人工修改")
+    if mode == "adopt":
+        # Contract v2 §2.5: no hard-coded Han gate. Accept any script that
+        # matches the project's target language; unknown custom scripts pass.
+        # Load manuscript/settings first so the real target_language is used
+        # instead of silently falling back to the default ("zh-Hans").
+        if ms is None:
+            ms = store.load_manuscript(book_id)
+        if unit is None:
+            unit = ms.unit(unit_id) if unit_id else None
+            if unit is None:
+                raise ValueError("找不到对应段落")
+        settings = None
+        try:
+            settings = store.load_settings(book_id)
+        except Exception:
+            settings = None
+        _tgt = _resolve_target_lang(ms, settings)
+        _src_text = str(unit.source_plain() or "").strip() if unit is not None else ""
+        if not replacement:
+            raise ValueError("AI 返回的替换译文为空，已拒绝写入；请重试或使用人工修改")
+        if not languages.detect_script_match(replacement, _tgt):
+            raise ValueError("AI 返回的替换译文与目标语言不符，已拒绝写入；请重试或使用人工修改")
+        if _src_text and replacement == _src_text and len(replacement) > 20:
+            raise ValueError("AI 返回的替换译文与原文相同，已拒绝写入；请重试或使用人工修改")
     if ms is None:
         ms = store.load_manuscript(book_id)
         unit = ms.unit(unit_id) if unit_id else None
@@ -596,6 +646,82 @@ def apply_issue(book_id: str, issue_id: str, text: str,
         store.save_json(_path(book_id), data)
     return {"ok": True, "issue": issue, "unit_id": unit_id,
             "translation": unit.translation_plain()}
+
+
+def apply_issue_batch(book_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Apply many pre-approved replacements with a single manuscript load/save.
+
+    The one-click "auto accept reliable suggestions" flow used to call
+    :func:`apply_issue` once per issue, which re-parsed and re-serialised the
+    entire manuscript every time (O(N × book size)). On mobile this cost several
+    seconds per item. This variant loads the manuscript and settings once,
+    applies every replacement in memory, then saves once.
+    """
+    if not store.p_manuscript(book_id).exists():
+        raise ValueError("项目不存在")
+    ms = store.load_manuscript(book_id)
+    try:
+        settings = store.load_settings(book_id)
+    except Exception:
+        settings = None
+    _tgt = _resolve_target_lang(ms, settings)
+
+    data = store.read_json(_path(book_id), {})
+    if not isinstance(data, dict):
+        data = {}
+    issues = list(data.get("issues") or [])
+    by_id = {str(x.get("id") or ""): x for x in issues if isinstance(x, dict)}
+
+    applied: list[str] = []
+    failed: list[dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        issue_id = str(item.get("issue_id") or "")
+        issue = by_id.get(issue_id)
+        if issue is None:
+            failed.append({"issue_id": issue_id, "error": "审阅问题不存在或已过期"})
+            continue
+        if issue.get("resolved"):
+            continue
+        unit_id = str(issue.get("unit_id") or "")
+        unit = ms.unit(unit_id) if unit_id else None
+        if unit is None:
+            failed.append({"issue_id": issue_id, "error": "找不到对应段落"})
+            continue
+        replacement = str(item.get("text") or "").strip()
+        if not replacement:
+            # Reliable issues always carry a replacement. Do not pay for an LLM
+            # round-trip here; surface it so the caller can use manual edit.
+            failed.append({"issue_id": issue_id, "error": "缺少替换译文，请使用人工修改"})
+            continue
+        mode = str(item.get("mode") or "adopt")
+        if mode == "adopt":
+            _src_text = str(unit.source_plain() or "").strip()
+            if not languages.detect_script_match(replacement, _tgt):
+                failed.append({"issue_id": issue_id, "error": "替换译文与目标语言不符"})
+                continue
+            if _src_text and replacement == _src_text and len(replacement) > 20:
+                failed.append({"issue_id": issue_id, "error": "替换译文与原文相同"})
+                continue
+        try:
+            _write_plain_translation(unit, replacement)
+        except ValueError as exc:
+            failed.append({"issue_id": issue_id, "error": str(exc)})
+            continue
+        issue["replacement"] = replacement
+        issue.update({"resolved": True, "resolved_by": mode,
+                      "resolved_at": datetime.now().isoformat(timespec="seconds")})
+        applied.append(issue_id)
+
+    if applied:
+        store.save_manuscript(ms)
+        data["issues"] = issues
+        with _REVIEW_LOCK:
+            store.save_json(_path(book_id), data)
+
+    return {"ok": True, "applied": len(applied), "failed": failed,
+            "applied_ids": applied}
 
 
 def snapshot_batch(book_id: str) -> dict[str, Any]:

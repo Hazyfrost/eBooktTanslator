@@ -22,7 +22,7 @@ import re
 from datetime import datetime
 from typing import Any
 
-from . import config, store
+from . import config, store, template_learner
 from .manuscript import save_json
 from .schemas import GlossaryEntry, TranslationSettings
 
@@ -36,11 +36,13 @@ FIELD_KEYS = (
     "style", "syntax_mode", "rhetoric", "annotation_per_paragraph",
     "annotate_person_names", "custom_instructions", "points_per_chapter",
     "key_sentence_ratio", "recall_sensitivity", "glossary",
-    "learned_profile",
+    "learned_profile", "source_lang", "target_lang",
 )
 BOOL_KEYS = ("annotation_per_paragraph", "annotate_person_names")
 STYLE_KEYS = ("", "literal", "balanced", "popular", "popular_science")
-SYNTAX_KEYS = ("", "chinese", "source")
+# ``""`` = universal (any language pair). ``target_idiomatic`` / ``source_faithful``
+# are the language-agnostic names; ``chinese`` / ``source`` stay as legacy aliases.
+SYNTAX_KEYS = ("", "target_idiomatic", "source_faithful", "chinese", "source")
 RHETORIC_KEYS = ("", "aware", "conservative", "off")
 KIND_LABELS = {
     "general": "通用", "discipline": "学科", "author": "人物",
@@ -95,7 +97,7 @@ BUILTINS: tuple[dict[str, Any], ...] = (
             "style": "popular",
             "rhetoric": "aware",
             "custom_instructions": (
-                "比喻、谚语与幽默先判断修辞功能再翻译，中文没有现成说法时保留原意象，不硬套成语；"
+                "比喻、谚语与幽默先判断修辞功能再翻译，目标语没有现成说法时保留原意象，不硬套目标语成语；"
                 "不加入网络用语或本土典故，不替作者补充解释。"
             ),
         },
@@ -183,7 +185,7 @@ def seed_builtins(data: dict[str, Any], only: set[str] | frozenset[str] | None =
         data["templates"].append({
             **tpl, "enabled": True, "reference_ids": [], "version": 1,
             "created_at": _now(), "updated_at": _now(), "history": [],
-            "builtin": True,
+            "builtin": True, "allow_cross_recall": False,
             "fields": normalize_fields(tpl.get("fields") or {}),
         })
     data["seeded"] = True
@@ -197,48 +199,31 @@ def _as_bool(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _is_builtin_id(template_id: Any) -> bool:
+    """Builtin base templates (``tpl-*``) never lend their craft to other books."""
+    return str(template_id or "").strip().startswith("tpl-")
+
+
+def default_allow_cross_recall(template_id: Any, builtin: bool = False) -> bool:
+    """Cross-template recall default: off for builtin ``tpl-*``, on for custom/learned."""
+    if builtin or _is_builtin_id(template_id):
+        return False
+    return True
+
+
+def _allow_cross_recall(t: dict[str, Any]) -> bool:
+    """Resolve the stored flag, falling back to the id/builtin default."""
+    raw = t.get("allow_cross_recall")
+    if isinstance(raw, bool):
+        return raw
+    if raw is not None and str(raw).strip() != "":
+        return _as_bool(raw)
+    return default_allow_cross_recall(t.get("id"), bool(t.get("builtin")))
+
+
 def _clean_learned_profile(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    def scalar(value: Any) -> Any:
-        if isinstance(value, (int, float, bool)):
-            return value
-        text = str(value or "").strip()
-        return text[:160] if text else ""
-    rules: list[dict[str, str]] = []
-    for row in raw.get("rules") if isinstance(raw.get("rules"), list) else []:
-        if not isinstance(row, dict):
-            continue
-        instruction = str(row.get("instruction", "") or "").strip()
-        if not instruction:
-            continue
-        rules.append({"dimension": str(row.get("dimension", "通用") or "通用")[:24],
-                      "instruction": instruction[:240],
-                      "evidence": str(row.get("evidence", "") or "")[:200]})
-        if len(rules) >= 20:
-            break
-    terms: list[dict[str, str]] = []
-    for row in raw.get("terms") if isinstance(raw.get("terms"), list) else []:
-        if not isinstance(row, dict):
-            continue
-        source = str(row.get("source", "") or "").strip()
-        target = str(row.get("target", "") or "").strip()
-        if source and target:
-            terms.append({"source": source[:120], "target": target[:120]})
-        if len(terms) >= 40:
-            break
-    signals_raw = raw.get("signals") if isinstance(raw.get("signals"), dict) else {}
-    signals = {str(k)[:40]: scalar(v) for k, v in list(signals_raw.items())[:30]}
-    provenance_raw = raw.get("provenance") if isinstance(raw.get("provenance"), dict) else {}
-    provenance = {str(k)[:40]: scalar(v) for k, v in list(provenance_raw.items())[:20]}
-    avoid = [str(x).strip()[:240] for x in (raw.get("avoid") or [])
-             if str(x).strip()][:10]
-    if not (rules or avoid or terms or signals):
-        return None
-    return {"schema": "learned-template/v2",
-            "scope": str(raw.get("scope", "") or "")[:200],
-            "signals": signals, "rules": rules, "avoid": avoid,
-            "terms": terms, "provenance": provenance}
+    """Canonical ``learned-template/v3`` only; ``v2`` cards are dropped."""
+    return template_learner.clean_v3_profile(raw)
 
 
 def normalize_fields(raw: Any) -> dict[str, Any]:
@@ -408,6 +393,7 @@ def effective(template_id: str, data: dict[str, Any] | None = None) -> dict[str,
         "tags": [str(x) for x in (leaf.get("tags") or [])][:12],
         "notes": str(leaf.get("notes", "") or ""),
         "enabled": enabled, "fields": fields, "reference_ids": refs,
+        "allow_cross_recall": _allow_cross_recall(leaf),
         "version": int(leaf.get("version", 1) or 1),
         "updated_at": str(leaf.get("updated_at", "") or ""),
     }
@@ -493,6 +479,7 @@ def public() -> dict[str, Any]:
             "learned_books": t.get("learned_books") or learned_map.get(t["id"], []),
             "chain": eff.get("chain") or [], "depth": eff.get("depth", 0),
             "builtin": bool(t.get("builtin")),
+            "allow_cross_recall": _allow_cross_recall(t),
             "children": [str(x.get("id", "")) for x in data["templates"]
                          if isinstance(x, dict) and x.get("parent") == t["id"]],
             "created_at": t.get("created_at", ""), "updated_at": t.get("updated_at", ""),
@@ -517,6 +504,7 @@ def _snapshot(t: dict[str, Any]) -> dict[str, Any]:
         "notes": t.get("notes", ""), "fields": t.get("fields") or {},
         "reference_ids": t.get("reference_ids") or [],
         "enabled": bool(t.get("enabled", True)),
+        "allow_cross_recall": _allow_cross_recall(t),
         "learned_books": t.get("learned_books") or [],
     }
 
@@ -538,6 +526,9 @@ def save_template(payload: dict[str, Any]) -> dict[str, Any]:
         tags = [x.strip()[:24] for x in re.split(r"[,，;；\s]+", payload["tags"]) if x.strip()][:12]
     notes = str(payload.get("notes", "") or "")[:1000]
     learned_payload = payload.get("learned_books")
+    raw_allow = payload.get("allow_cross_recall")
+    allow_cross_recall = (None if raw_allow is None or str(raw_allow).strip() == ""
+                          else _as_bool(raw_allow))
 
     index = _by_id(data)
     if tpl_id and tpl_id in index:
@@ -548,6 +539,8 @@ def save_template(payload: dict[str, Any]) -> dict[str, Any]:
         if parent and len(chain(parent, data)) >= MAX_DEPTH:
             raise ValueError(f"模板继承层数不得超过 {MAX_DEPTH} 层")
         t = index[tpl_id]
+        if allow_cross_recall is None:
+            allow_cross_recall = _allow_cross_recall(t)
         # Autosave fires on every debounce. Only a real content change creates
         # a new version / history entry, otherwise a single typed sentence
         # would produce dozens of identical versions.
@@ -555,6 +548,7 @@ def save_template(payload: dict[str, Any]) -> dict[str, Any]:
             "name": name, "kind": kind, "parent": parent, "tags": tags,
             "notes": notes, "fields": fields, "reference_ids": refs,
             "enabled": bool(payload.get("enabled", True)),
+            "allow_cross_recall": allow_cross_recall,
         }.items())
         if changed:
             t["history"] = ((t.get("history") or []) + [_snapshot(t)])[-12:]
@@ -565,6 +559,7 @@ def save_template(payload: dict[str, Any]) -> dict[str, Any]:
                                     if learned_payload is not None
                                     else _normalize_learned_books(t.get("learned_books") or [])),
                   "enabled": bool(payload.get("enabled", True)),
+                  "allow_cross_recall": allow_cross_recall,
                   "updated_at": _now()})
         created = False
     else:
@@ -574,10 +569,13 @@ def save_template(payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("母模板不存在")
         if parent and len(chain(parent, data)) >= MAX_DEPTH:
             raise ValueError(f"模板继承层数不得超过 {MAX_DEPTH} 层")
+        if allow_cross_recall is None:
+            allow_cross_recall = default_allow_cross_recall(tpl_id, False)
         t = {"id": tpl_id, "name": name, "kind": kind, "parent": parent,
              "tags": tags, "notes": notes, "fields": fields, "reference_ids": refs,
              "learned_books": _normalize_learned_books(learned_payload or []),
              "enabled": bool(payload.get("enabled", True)), "builtin": False,
+             "allow_cross_recall": allow_cross_recall,
              "version": 1, "history": [], "created_at": _now(), "updated_at": _now()}
         data["templates"].append(t)
         created = True
@@ -608,8 +606,107 @@ def undo_template(template_id: str) -> dict[str, Any]:
     return {"ok": True, "template": effective(template_id, data)}
 
 
-def merge_templates(source_id: str, target_id: str) -> dict[str, Any]:
-    """Merge template A's content into template B; both remain in the library."""
+def _merge_v3_profiles(source: dict[str, Any], target: dict[str, Any],
+                       source_id: str = "") -> dict[str, Any] | None:
+    """Union two ``learned-template/v3`` cards; ``v2`` cards are dropped."""
+    source = template_learner.clean_v3_profile(source) or {}
+    target = template_learner.clean_v3_profile(target) or {}
+    if not source and not target:
+        return None
+
+    def _union(key: str, cap: int) -> list[dict[str, Any]]:
+        rows: dict[tuple[str, str], dict[str, Any]] = {}
+        for src in (target, source):
+            for row in src.get(key) or []:
+                if not isinstance(row, dict):
+                    continue
+                trigger = str(row.get("trigger") or "")
+                if not trigger:
+                    continue
+                k = (str(row.get("dimension") or ""), trigger)
+                if k in rows:
+                    rows[k]["support_count"] = (int(rows[k].get("support_count", 1) or 1)
+                                                + int(row.get("support_count", 1) or 1))
+                else:
+                    rows[k] = dict(row)
+        return sorted(rows.values(),
+                      key=lambda r: int(r.get("support_count", 1) or 1),
+                      reverse=True)[:cap]
+
+    exemplars: list[dict[str, Any]] = []
+    seen_ex: set[str] = set()
+    for src in (target, source):
+        for row in src.get("exemplars") or []:
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("source") or "").strip().lower()
+            if not key or key in seen_ex:
+                continue
+            seen_ex.add(key)
+            exemplars.append(dict(row))
+            if len(exemplars) >= 6:
+                break
+
+    terms: list[dict[str, str]] = []
+    seen_terms: set[str] = set()
+    for src in (target, source):
+        for row in src.get("terms") or []:
+            if not isinstance(row, dict) or not row.get("source") or not row.get("target"):
+                continue
+            key = str(row["source"]).strip().lower()
+            if key and key not in seen_terms:
+                seen_terms.add(key)
+                terms.append({"source": str(row["source"])[:120],
+                              "target": str(row["target"])[:120]})
+
+    provenance = dict(source.get("provenance") or {})
+    provenance.update(target.get("provenance") or {})
+    provenance["merged_from"] = str(source_id or "")
+    profile = {
+        "schema": "learned-template/v3",
+        "genre": str(target.get("genre") or source.get("genre") or "")[:40],
+        "scope": str(target.get("scope") or source.get("scope") or "")[:200],
+        "signals": dict(source.get("signals") or {}) | dict(target.get("signals") or {}),
+        "genre_craft": _union("genre_craft", 8),
+        "universal_craft": _union("universal_craft", 4),
+        "exemplars": exemplars[:6],
+        "avoid": list(dict.fromkeys(
+            [str(x) for x in list(target.get("avoid") or []) + list(source.get("avoid") or [])]))[:6],
+        "terms": terms[:40],
+        "quality_warning": str(target.get("quality_warning")
+                               or source.get("quality_warning") or "")[:240],
+        "provenance": provenance,
+    }
+    return template_learner.clean_v3_profile(profile) or profile
+
+
+def _is_chinese_variant(lang: str) -> bool:
+    """``zh`` / ``zh-Hans`` / ``zh-Hant`` / ``zh_CN`` ... all count as Chinese."""
+    return str(lang or "").strip().lower().replace("_", "-").split("-")[0] == "zh"
+
+
+def _pair_is_en_to_zh(source_lang: str, target_lang: str) -> bool:
+    """True when the EN->ZH glossary of ``tpl-physics`` is actually usable.
+
+    ``source_lang`` empty means "unknown/universal", so we fall back to the
+    target side: any Chinese variant target is treated as EN->ZH.
+    """
+    src = str(source_lang or "").strip().lower().replace("_", "-")
+    dst = str(target_lang or "").strip().lower().replace("_", "-")
+    if src:
+        return src.split("-")[0] == "en" and _is_chinese_variant(dst)
+    return _is_chinese_variant(dst)
+
+
+def merge_templates(source_id: str, target_id: str,
+                    source_lang: str = "", target_lang: str = "zh-Hans") -> dict[str, Any]:
+    """Merge template A's content into template B; both remain in the library.
+
+    ``source_lang`` / ``target_lang`` describe the language pair the merge is
+    for. They only gate language-specific payloads (currently the EN->ZH
+    glossary baked into ``tpl-physics``) so English->Chinese physics terms
+    never leak into ``zh->en`` or ``fr->de`` merges.
+    """
     source_id, target_id = str(source_id or ""), str(target_id or "")
     if not source_id or not target_id:
         raise ValueError("请选择源模板和要合并到的模板")
@@ -638,47 +735,47 @@ def merge_templates(source_id: str, target_id: str) -> dict[str, Any]:
             target_lines += ["", header] + additions
     merged["custom_instructions"] = ("\n".join(target_lines)).strip()[:2000]
 
+    # Language gate: the built-in physics template ships an EN->ZH glossary.
+    # Only carry it when the merge really targets EN->ZH, otherwise English
+    # physics terms would leak into zh->en / fr->de templates.
+    en_to_zh = _pair_is_en_to_zh(source_lang, target_lang)
+
+    def _glossary_ok(tid: str, fields: dict[str, Any]) -> bool:
+        if en_to_zh:
+            return True
+        if str(tid or "") == "tpl-physics":
+            return False
+        # Cards that declare their own pair are honoured; undeclared ones pass.
+        card_src = str(fields.get("source_lang") or "").strip().lower()
+        card_dst = str(fields.get("target_lang") or "").strip().lower()
+        if card_src or card_dst:
+            return (card_src.split("-")[0] == str(source_lang or "").strip().lower().split("-")[0]
+                    and card_dst.split("-")[0] == str(target_lang or "").strip().lower().split("-")[0])
+        return True
+
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for row in list(tf.get("glossary") or []) + list(sf.get("glossary") or []):
-        if not isinstance(row, dict):
+    for tid, fields in ((target_id, tf), (source_id, sf)):
+        if not _glossary_ok(tid, fields):
             continue
-        key = str(row.get("source", "")).strip().lower()
-        if key and key not in seen:
-            seen.add(key)
-            rows.append(dict(row))
+        for row in list(fields.get("glossary") or []):
+            if not isinstance(row, dict):
+                continue
+            key = str(row.get("source", "")).strip().lower()
+            if key and key not in seen:
+                seen.add(key)
+                rows.append(dict(row))
     if rows:
         merged["glossary"] = rows[:60]
+    elif not en_to_zh:
+        merged.pop("glossary", None)
 
     sp = sf.get("learned_profile") if isinstance(sf.get("learned_profile"), dict) else {}
     tp = tf.get("learned_profile") if isinstance(tf.get("learned_profile"), dict) else {}
     if sp or tp:
-        profile = dict(tp or sp)
-        rules = []
-        seen_rules: set[tuple[str, str]] = set()
-        for row in list(tp.get("rules") or []) + list(sp.get("rules") or []):
-            if not isinstance(row, dict):
-                continue
-            key = (str(row.get("dimension", "")), str(row.get("instruction", "")))
-            if key in seen_rules:
-                continue
-            seen_rules.add(key)
-            rules.append(row)
-        profile["schema"] = "learned-template/v2"
-        profile["rules"] = rules[:20]
-        profile["avoid"] = list(dict.fromkeys(
-            [str(x) for x in list(tp.get("avoid") or []) + list(sp.get("avoid") or [])]))[:10]
-        terms = {}
-        for row in list(tp.get("terms") or []) + list(sp.get("terms") or []):
-            if isinstance(row, dict) and row.get("source") and row.get("target"):
-                terms.setdefault(str(row["source"]).lower(), row)
-        profile["terms"] = list(terms.values())[:40]
-        profile["signals"] = dict(sp.get("signals") or {}) | dict(tp.get("signals") or {})
-        provenance = dict(sp.get("provenance") or {})
-        provenance.update(tp.get("provenance") or {})
-        provenance["merged_from"] = source_id
-        profile["provenance"] = provenance
-        merged["learned_profile"] = profile
+        profile = _merge_v3_profiles(sp, tp, source_id)
+        if profile:
+            merged["learned_profile"] = profile
 
     def books(rows: Any) -> list[dict[str, Any]]:
         out = []
@@ -939,13 +1036,12 @@ def prompt_text(tpl: dict[str, Any] | None) -> str:
              + "）"]
     f = tpl.get("fields") or {}
     profile = f.get("learned_profile")
-    if isinstance(profile, dict) and profile.get("schema") == "learned-template/v2":
-        compact = {key: profile.get(key) for key in
-                   ("schema", "scope", "signals", "rules", "avoid")}
-        lines.append("结构化学习档案（JSON；优先按 rules / signals / avoid 执行）：")
-        lines.append(json.dumps(compact, ensure_ascii=False, separators=(",", ":")))
+    if isinstance(profile, dict) and profile.get("schema") == "learned-template/v3":
+        card = template_learner.format_v3_prompt(profile)
+        if card:
+            lines.append(card)
         if f.get("custom_instructions"):
-            lines.append("人工说明/补充（如与 JSON 冲突，以人工说明为准）："
+            lines.append("人工说明/补充（与上面译法卡冲突时以人工说明为准）："
                          + str(f["custom_instructions"])[:1000])
     elif f.get("custom_instructions"):
         lines.append("固定要求：" + str(f["custom_instructions"])[:1200])
@@ -963,7 +1059,9 @@ def prompt_text(tpl: dict[str, Any] | None) -> str:
         labels = {"aware": "识别修辞", "conservative": "修辞保守", "off": "不做修辞改写"}
         extras.append("修辞=" + labels.get(f["rhetoric"], str(f["rhetoric"])))
     if f.get("syntax_mode"):
-        labels = {"chinese": "中文句法重组", "source": "保留源语序"}
+        labels = {"target_idiomatic": "目标语地道语序",
+                  "source_faithful": "贴近原文结构",
+                  "chinese": "中文句法重组", "source": "保留源语序"}
         extras.append("句法=" + labels.get(f["syntax_mode"], str(f["syntax_mode"])))
     if "annotation_per_paragraph" in f:
         extras.append("原词括注=" + ("开" if f["annotation_per_paragraph"] else "关"))

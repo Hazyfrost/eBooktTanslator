@@ -347,7 +347,7 @@ def load_manuscript(book_id: str) -> Manuscript:
 
 
 def save_settings(book_id: str, settings: TranslationSettings) -> None:
-    save_json(p_settings(book_id), settings.model_dump())
+    save_json(p_settings(book_id), settings.dict())
 
 
 def default_settings() -> TranslationSettings:
@@ -358,7 +358,7 @@ def default_settings() -> TranslationSettings:
     API keys or API base URLs.
     """
     raw = read_json(config.DEFAULT_SETTINGS_FILE, {})
-    data = TranslationSettings().model_dump()
+    data = TranslationSettings().dict()
     if isinstance(raw, dict):
         data.update({k: v for k, v in raw.items() if k in data})
     return TranslationSettings(**data)
@@ -366,7 +366,7 @@ def default_settings() -> TranslationSettings:
 
 def load_settings(book_id: str) -> TranslationSettings:
     saved = read_json(p_settings(book_id), {})
-    base = default_settings().model_dump()
+    base = default_settings().dict()
     if isinstance(saved, dict):
         base.update(saved)
     settings = TranslationSettings(**base)

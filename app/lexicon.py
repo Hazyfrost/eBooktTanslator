@@ -254,7 +254,7 @@ def scan(book_id: str, report: dict[str, Any] | None = None,
         if prev and prev.get("target") and prev.get("origin") in ("human", "dictionary"):
             row.update({k: prev[k] for k in ("target", "note", "origin", "confidence", "status")
                         if k in prev})
-    lookup_settings = settings.model_copy(update={"lexicon_lookup": bool(use_model)
+    lookup_settings = settings.copy(update={"lexicon_lookup": bool(use_model)
                                                   and settings.lexicon_lookup})
     usage = {"requests": 0, "tokens_in": 0, "tokens_out": 0}
     if use_model:

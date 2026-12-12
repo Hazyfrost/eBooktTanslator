@@ -420,12 +420,19 @@ def build_prompt(units: list[Unit], settings: TranslationSettings,
                  name_hints: dict[str, str] | None = None,
                  annotated_names: list[str] | None = None,
                  lang: str = "en",
-                 outline_data: dict[str, Any] | None = None) -> tuple[str, list[int]]:
-    """Return (user_prompt, per-unit marker offsets)."""
+                 outline_data: dict[str, Any] | None = None,
+                 target_lang: str = "zh-Hans") -> tuple[str, list[int]]:
+    """Return (user_prompt, per-unit marker offsets).
+
+    ``target_lang`` defaults to ``"zh-Hans"`` so existing callers keep the
+    original Simplified-Chinese wording (Contract v2 §2.6).
+    """
     offs = offsets(units)
     combined = SEG.join(_shift(u.source_marked(), off)
                         for u, off in zip(units, offs))
     pl = languages.profile(lang)["prompt_label"]
+    tp = languages.target_profile(target_lang)
+    target_label = f"{tp['name_zh']}（{tp['native_name']} / {tp['bcp47']}）"
     parts: list[str] = []
     if book_title:
         parts.append(f"书名：{book_title}")
@@ -460,7 +467,7 @@ def build_prompt(units: list[Unit], settings: TranslationSettings,
         "【待译范围（重要）】本次唯一待译内容是最后「请翻译下列带占位符的原文」区块里的整块文本，"
         f"其中包含 {len(units)} 个短单元；上方所有【…】条目都是只读参考，不是待译内容，"
         f"不得抄进译文，其中出现的{pl}也不能成为跳过原文的理由。"
-        "整块文本里的每个单元都要逐字译成简体中文；括号内的自然语言照常翻译，"
+        f"整块文本里的每个单元都要逐字译成{target_label}；括号内的自然语言照常翻译，"
         "不得概括、不得合并单元、不得漏译任何一段。"
         "⟦数字⟧ 是全局编号：必须原样保留全部标记的数字、顺序与数量，"
         "不得跨单元移动标记；locked 索引对应的片段原样返回（本批通常没有）。"
@@ -816,6 +823,7 @@ def build_json_batch_prompt(
     rules_list: list[Any] | None = None,
     lang: str = "en",
     outline_data: dict[str, Any] | None = None,
+    target_lang: str = "zh-Hans",
 ) -> tuple[str, dict[str, tuple[int, Unit, list[int]]]]:
     """Build the JSON 1-to-1 batch prompt.
 
@@ -831,6 +839,8 @@ def build_json_batch_prompt(
         source_obj[key] = unit.source_marked()
 
     pl = languages.profile(lang)["prompt_label"]
+    tp = languages.target_profile(target_lang)
+    target_label = f"{tp['name_zh']}（{tp['native_name']} / {tp['bcp47']}）"
     parts: list[str] = []
     if book_title:
         parts.append(f"书名：{book_title}")
@@ -864,7 +874,7 @@ def build_json_batch_prompt(
         "【待译范围（重要）】本次唯一待译内容是最后带标签的 JSON 区块中的键值对；"
         "上方所有【…】条目都是只读参考，不是待译内容，不得抄进译文，"
         f"其中出现的{pl}也不能成为跳过原文的理由。"
-        "每个键的值都要逐字译成简体中文，不得概括、不得合并、不得漏译。"
+        f"每个键的值都要逐字译成{target_label}，不得概括、不得合并、不得漏译。"
     )
     source_json = json.dumps(source_obj, ensure_ascii=False)
     parts.append(f"<SOURCE_JSON>{source_json}</SOURCE_JSON>")

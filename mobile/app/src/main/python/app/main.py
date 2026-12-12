@@ -20,9 +20,11 @@ from fastapi.staticfiles import StaticFiles
 from . import (chinese, ai_review, calibre, config, connections, dictionary as dictionary_mod,
                epub_io, facts, formats, glossary,
                images as image_mod, languages, lexicon, markdown as md,
-               memory as memory_mod, names as names_mod, outline, parallel, pdf_ocr, references,
+               memory as memory_mod, names as names_mod, outline, parallel, pdf_ocr,
+               pdf_ocr_runtime, references,
                report as report_mod, rules, store, studio, studio_queue, system_open,
                templates, termbook, usage as usage_mod, web_book)
+from . import core_terms
 from .core_terms import CORE_TERMS
 from .llm import LLMError, get_adapter
 from .pipeline import Pipeline, import_book
@@ -43,6 +45,9 @@ from .schemas import (DEFAULT_CONCURRENCY, ApplyRevisionRequest, CalibreConfigRe
                       TranslationSettings, TranslateRequest, TrialRequest)
 
 app = FastAPI(title="电子书翻译工作台", version="stage1+")
+# Contract v1 §3: PDF OCR runtime management routes (/api/pdf-ocr/runtime*).
+if getattr(pdf_ocr_runtime, "router", None) is not None:
+    app.include_router(pdf_ocr_runtime.router)
 STATIC = Path(__file__).resolve().parent / "static"
 _running: dict[str, bool] = {}
 _trial_running: dict[str, bool] = {}
@@ -212,8 +217,11 @@ def status() -> dict[str, Any]:
         "data_dir": str(config.DATA_DIR),
         "source_language": config.SOURCE_LANGUAGE,
         "target_language": config.TARGET_LANGUAGE,
+        "languages": languages.list_languages(),
         "source_languages": [{"code": c, "label": languages.label(c)}
-                             for c in languages.SUPPORTED],
+                             for c in languages.BUILTIN_LANGUAGES],
+        "target_languages": [{"code": c, "label": languages.label(c)}
+                             for c in languages.BUILTIN_LANGUAGES],
         "formats": [{"key": k, **formats.info(k)}
                     for k in ("epub", "docx", "html", "txt", "md",
                               "pdf", "mobi", "azw3")],
@@ -221,7 +229,7 @@ def status() -> dict[str, Any]:
                           "MOBI/AZW3 经本机 Calibre 转 EPUB 解析，导出后再派生回原格式；"
                           "Calibre 转换产物一律是额外文件，不覆盖主导出；不支持 DRM"),
         "calibre": calibre.probe(),
-        "scope": ("阶段 0 + 1 + 2 + 3：英语／法语／德语译简体中文；可取消、限流/配额提示、"
+        "scope": ("阶段 0 + 1 + 2 + 3：多语种互译与简繁本地化；可取消、限流/配额提示、"
                   "token 与预计时间、Markdown 预览；术语对照表与独立译者注五种原生格式均支持；"
                   "翻译要求可保存为可继承的模板并可上传参考中译本学习翻译方法；"
                   "文字型 PDF 带质量门禁；MOBI/AZW3 与派生格式经本机 Calibre；"
@@ -262,7 +270,7 @@ def status() -> dict[str, Any]:
         "parallel_template_enabled": True,
         "web_import_enabled": True,
         "web_import_note": "只抓同一站点、同一目录下的页面；逐页请求，可先预览章节再导入",
-        "syntax_modes": ["chinese", "source"],
+        "syntax_modes": ["target_idiomatic", "source_faithful"],
         "context_modes": ["fast", "steady", "slow"],
         "concurrency_default": DEFAULT_CONCURRENCY,
     }
@@ -277,7 +285,7 @@ def get_connection() -> dict[str, Any]:
 
 @app.post("/api/connection")
 def set_connection(payload: ConnectionPayload) -> dict[str, Any]:
-    connections.save(payload.model_dump())
+    connections.save(payload.dict())
     return {"ok": True, "config": connections.public_config(), "status": connections.status()}
 
 
@@ -480,7 +488,10 @@ def residues(book_id: str) -> dict[str, Any]:
             spans = rules.untranslated_spans(source, plain, allowed, lang)
             spans += rules.untranslated_brackets(source, plain, allowed, lang)
             spans += rules.untranslated_phrases(source, plain, allowed, lang)
-            for term, target in CORE_TERMS.items():
+            src_lang = languages.normalize_code(ms.source_language)
+            tgt_lang = languages.normalize_code(getattr(ms, "target_language", "")
+                                                or config.TARGET_LANGUAGE)
+            for term, target in core_terms.terms_for_pair(src_lang, tgt_lang).items():
                 if (target not in plain
                         and re.search(r"(?<![\w])" + re.escape(term) + r"(?![\w])",
                                       source, re.IGNORECASE)
@@ -609,7 +620,7 @@ def markdown_preview(book_id: str, offset: int = 0, limit: int = 100000,
 
 @app.get("/api/books/{book_id}/settings")
 def get_settings(book_id: str) -> dict[str, Any]:
-    return {"settings": store.load_settings(book_id).model_dump(),
+    return {"settings": store.load_settings(book_id).dict(),
             "llm": connections.status()}
 
 
@@ -644,14 +655,17 @@ def set_settings(book_id: str, settings: TranslationSettings,
     # must keep using the same morphology outside the Pipeline.
     ms = store.load_manuscript(book_id)
     code = languages.normalize_code(settings.source_language)
-    if ms.source_language != code:
+    target_code = languages.normalize_code(
+        getattr(settings, "target_language", "") or config.TARGET_LANGUAGE)
+    if ms.source_language != code or getattr(ms, "target_language", "") != target_code:
         ms.source_language = code
+        setattr(ms, "target_language", target_code)
         store.save_manuscript(ms)
     saved: dict[str, Any] = {}
     if record and settings.custom_instructions.strip():
         saved = templates.record_requirement(settings.custom_instructions, book_id,
-                                             settings=settings.model_dump())
-    return {"ok": True, "settings": settings.model_dump(),
+                                             settings=settings.dict())
+    return {"ok": True, "settings": settings.dict(),
             "source_language": code, "requirement_history": saved}
 
 
@@ -1294,6 +1308,17 @@ def apply_ai_review(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.post("/api/books/{book_id}/ai-review/apply-batch")
+def apply_ai_review_batch(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        items = payload.get("items")
+        if not isinstance(items, list):
+            raise ValueError("items 必须是数组")
+        return ai_review.apply_issue_batch(book_id, items)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 # ---------- feedback / export / re-import ----------
 
 @app.post("/api/books/{book_id}/feedback")
@@ -1493,7 +1518,7 @@ def get_outline(book_id: str) -> dict[str, Any]:
 @app.post("/api/books/{book_id}/outline")
 def edit_outline(book_id: str, req: OutlineEditRequest) -> dict[str, Any]:
     _pipe(book_id)
-    return outline.edit(book_id, req.model_dump())
+    return outline.edit(book_id, req.dict())
 
 
 @app.post("/api/books/{book_id}/outline/opinion")
@@ -1576,7 +1601,7 @@ def get_termbook(book_id: str) -> dict[str, Any]:
 @app.post("/api/books/{book_id}/termbook")
 def edit_termbook(book_id: str, req: TermbookEditRequest) -> dict[str, Any]:
     p = _pipe(book_id)
-    result = termbook.set_items(book_id, p.ms, req.model_dump())
+    result = termbook.set_items(book_id, p.ms, req.dict())
     result["termbook"] = termbook.public(book_id)
     return result
 
@@ -1694,7 +1719,7 @@ def reorder_templates(payload: dict[str, Any]) -> dict[str, Any]:
 @app.post("/api/templates")
 def save_template(req: TemplateSaveRequest) -> dict[str, Any]:
     try:
-        return templates.save_template(req.model_dump())
+        return templates.save_template(req.dict())
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1751,7 +1776,7 @@ def bind_book_template(book_id: str, req: TemplateBindRequest) -> dict[str, Any]
         settings = store.load_settings(book_id)
         templates.apply_fields(settings, result["template"]["fields"])
         store.save_settings(book_id, settings)
-        result["settings"] = settings.model_dump()
+        result["settings"] = settings.dict()
     result["template_text"] = templates.prompt_text(result.get("template"))
     return {"ok": True, **result, "book_title": p.ms.title}
 
@@ -1794,7 +1819,7 @@ def pin_template_draft(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
 def save_requirement(req: RequirementSaveRequest) -> dict[str, Any]:
     settings: dict[str, Any] = {}
     if req.book_id and store.p_settings(req.book_id).exists():
-        settings = store.load_settings(req.book_id).model_dump()
+        settings = store.load_settings(req.book_id).dict()
     return templates.record_requirement(req.text, req.book_id, req.title, settings)
 
 
@@ -1817,10 +1842,13 @@ def list_references() -> dict[str, Any]:
 
 
 @app.post("/api/references/upload")
-async def upload_reference(file: UploadFile = File(...)) -> dict[str, Any]:
+async def upload_reference(file: UploadFile = File(...),
+                           source_lang: str = Form(""),
+                           target_lang: str = Form("")) -> dict[str, Any]:
     content = await file.read()
     try:
-        return references.upload(file.filename or "", content)
+        return references.upload(file.filename or "", content,
+                                 target_lang=target_lang or config.TARGET_LANGUAGE)
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1840,7 +1868,7 @@ def learn_reference(ref_id: str, req: ReferenceLearnRequest) -> dict[str, Any]:
 
 @app.post("/api/references/{ref_id}")
 def update_reference(ref_id: str, req: ReferenceUpdateRequest) -> dict[str, Any]:
-    payload = {k: v for k, v in req.model_dump().items() if v is not None}
+    payload = {k: v for k, v in req.dict().items() if v is not None}
     try:
         return references.update(ref_id, payload)
     except ValueError as exc:
@@ -1939,11 +1967,14 @@ async def studio_analyze(reference: UploadFile = File(...),
                          original: UploadFile | None = File(None),
                          name: str = Form(""), book_id: str = Form(""),
                          use_model: bool = Form(True),
-                         level: str = Form("standard")) -> dict[str, Any]:
+                         level: str = Form("standard"),
+                         source_lang: str = Form(""),
+                         target_lang: str = Form("")) -> dict[str, Any]:
     ref_bytes = await reference.read()
     try:
         up = references.upload(reference.filename or "reference.epub", ref_bytes,
-                               require_samples=False)
+                               require_samples=False,
+                               target_lang=target_lang or config.TARGET_LANGUAGE)
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc
     rec = next((r for r in references.load()["items"] if r.get("id") == up["id"]), {})
@@ -1972,7 +2003,9 @@ async def studio_analyze_batch(references: list[UploadFile] = File(...),
                                original_map: str = Form(""),
                                name: str = Form(""),
                                use_model: bool = Form(True),
-                               level: str = Form("standard")) -> dict[str, Any]:
+                               level: str = Form("standard"),
+                               source_lang: str = Form(""),
+                               target_lang: str = Form("")) -> dict[str, Any]:
     """Several (original, Chinese edition) pairs -> one category-level template."""
     tmp_files: list[Path] = []
     try:
@@ -2003,7 +2036,8 @@ async def studio_analyze_batch(references: list[UploadFile] = File(...),
                           "original_path": origs[slot] if 0 <= slot < len(origs) else None,
                           "name": ""})
         adapter = get_adapter() if use_model else None
-        session = studio.analyze_many(items, adapter=adapter, name=name, level=level)
+        session = studio.analyze_many(items, adapter=adapter, name=name, level=level,
+                                      source_lang=source_lang, target_lang=target_lang)
         return {"ok": True, "session": session}
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc

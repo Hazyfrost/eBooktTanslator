@@ -21,7 +21,7 @@ from urllib.parse import unquote
 
 from lxml import etree
 
-from . import config, footnotes
+from . import config, footnotes, languages
 from .manuscript import Document, Manuscript, NoteLink, Slot, Unit
 from .store import PROJECT_MARKER
 
@@ -650,7 +650,50 @@ def _rewrite_image_alts(root: Any, doc_path: str, alt_map: dict[str, str]) -> in
     return changed
 
 
-def _image_appendix_xhtml(images: list[dict[str, Any]], opf_dir: str) -> str:
+def _resolve_target_lang(ms: Manuscript, target_lang: str | None = None) -> str:
+    """Contract v2 §2.7: explicit arg -> manuscript -> saved settings -> zh-Hans."""
+    if target_lang:
+        return str(target_lang)
+    lang = getattr(ms, "target_language", None)
+    if lang:
+        return str(lang)
+    try:
+        from . import store  # lazy: avoid an import cycle at module load
+        settings = store.load_settings(ms.book_id)
+        lang = getattr(settings, "target_language", None)
+        if lang:
+            return str(lang)
+    except Exception:
+        pass
+    return "zh-Hans"
+
+
+def _lang_attrs(target_lang: str | None = None, ms: Manuscript | None = None) -> tuple[str, bool]:
+    """Return (bcp47, is_rtl) for the resolved target language."""
+    lang = _resolve_target_lang(ms, target_lang) if ms is not None else (target_lang or "zh-Hans")
+    try:
+        tp = languages.target_profile(lang)
+    except Exception:
+        tp = {}
+    bcp47 = str(tp.get("bcp47") or lang or "zh-Hans")
+    return bcp47, bool(tp.get("rtl"))
+
+
+def _html_lang_attrs(bcp47: str, is_rtl: bool) -> str:
+    attrs = f' xml:lang="{html_escape(bcp47)}" lang="{html_escape(bcp47)}"'
+    if is_rtl:
+        attrs += ' dir="rtl"'
+    return attrs
+
+
+def _rtl_css(is_rtl: bool) -> str:
+    return "direction:rtl;" if is_rtl else ""
+
+
+def _image_appendix_xhtml(images: list[dict[str, Any]], opf_dir: str,
+                          target_lang: str | None = None,
+                          ms: Manuscript | None = None) -> str:
+    bcp47, is_rtl = _lang_attrs(target_lang, ms)
     sections: list[str] = []
     for i, r in enumerate(images, 1):
         rel_src = posixpath.relpath(r["path"], start=opf_dir or ".")
@@ -669,9 +712,9 @@ def _image_appendix_xhtml(images: list[dict[str, Any]], opf_dir: str) -> str:
         )
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-Hans" lang="zh-Hans">\n'
+        '<html xmlns="http://www.w3.org/1999/xhtml"' + _html_lang_attrs(bcp47, is_rtl) + '>\n'
         '<head><title>图片文字译文</title><meta charset="utf-8"/>'
-        '<style>body{font-family:serif;line-height:1.6;margin:1em}'
+        '<style>body{' + _rtl_css(is_rtl) + 'font-family:serif;line-height:1.6;margin:1em}'
         'section{border-top:1px solid #ccc;padding:1em 0}img{max-width:90%;height:auto}'
         '.et-label{font-size:.85em;color:#666;margin:.6em 0 .1em}'
         '.et-src{font-size:.9em}.et-zh{font-size:1em}</style></head>\n'
@@ -710,14 +753,16 @@ def read_image_appendix(path: Path) -> dict[str, dict[str, str]]:
     return {}
 
 
-def _translator_info_xhtml(info: str) -> str:
+def _translator_info_xhtml(info: str, target_lang: str | None = None,
+                           ms: Manuscript | None = None) -> str:
+    bcp47, is_rtl = _lang_attrs(target_lang, ms)
     lines = [x.strip() for x in str(info or "").strip().splitlines() if x.strip()]
     body = "".join("<p>" + html_escape(line) + "</p>" for line in lines)
     return ('<?xml version="1.0" encoding="utf-8"?>\n'
             '<!DOCTYPE html>\n'
-            '<html xmlns="' + XHTML_NS + '" lang="zh-Hans" xml:lang="zh-Hans">'
+            '<html xmlns="' + XHTML_NS + '"' + _html_lang_attrs(bcp47, is_rtl) + '>'
             '<head><meta charset="utf-8"/><title>译者信息</title>'
-            '<style>body{font-family:serif;line-height:1.9;margin:2em}'
+            '<style>body{' + _rtl_css(is_rtl) + 'font-family:serif;line-height:1.9;margin:2em}'
             'h1{font-size:1.4em}p{margin:.6em 0}</style></head>'
             '<body><h1>译者信息</h1>' + body + '</body></html>')
 
@@ -727,7 +772,10 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
                include_image_appendix: bool = True,
                translator_notes: dict[str, str] | None = None,
                termbook_xhtml: str = "",
-               translator_info: str = "") -> tuple[Path, dict[str, Any]]:
+               translator_info: str = "",
+               target_lang: str | None = None) -> tuple[Path, dict[str, Any]]:
+    target_lang = _resolve_target_lang(ms, target_lang)
+    bcp47, is_rtl = _lang_attrs(target_lang, ms)
     source = Path(source_epub or ms.source_epub)
     entries = read_entries(source)
     out_path = Path(out_path)
@@ -821,10 +869,12 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
         if alt_map:
             report["image_alts"] += _rewrite_image_alts(root, doc.path, alt_map)
         try:
-            root.set(XML_LANG, "zh-Hans")
+            root.set(XML_LANG, bcp47)
         except (ValueError, TypeError):
             pass
-        root.set("lang", "zh-Hans")
+        root.set("lang", bcp47)
+        if is_rtl:
+            root.set("dir", "rtl")
         modified[doc.path] = etree.tostring(
             root, encoding="utf-8", xml_declaration=True,
             doctype=doctype or None,
@@ -906,11 +956,12 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
         for el in opf_root.iter():
             name = local(el)
             if name == "language" and (el.text or "").strip():
-                el.text = "zh-Hans"
+                el.text = bcp47
             elif name == "title" and title_unit and title_unit.translation:
                 el.text = title_unit.translation_plain()
         if translated_images and include_image_appendix:
-            modified[appendix_path] = _image_appendix_xhtml(translated_images, opf_dir).encode("utf-8")
+            modified[appendix_path] = _image_appendix_xhtml(
+                translated_images, opf_dir, target_lang, ms).encode("utf-8")
             report["image_appendix"] = len(translated_images)
             manifest = next((e for e in opf_root.iter() if local(e) == "manifest"), None)
             spine = next((e for e in opf_root.iter() if local(e) == "spine"), None)
@@ -964,7 +1015,8 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
         manifest = next((e for e in opf_root.iter() if local(e) == "manifest"), None)
         spine = next((e for e in opf_root.iter() if local(e) == "spine"), None)
         if translator_info:
-            modified[info_path] = _translator_info_xhtml(translator_info).encode("utf-8")
+            modified[info_path] = _translator_info_xhtml(
+                translator_info, target_lang, ms).encode("utf-8")
             report["translator_info"] = True
             if manifest is not None:
                 ids = {attr(i, "id") for i in manifest.iter() if local(i) == "item"}
@@ -1000,8 +1052,8 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
         "book_id": ms.book_id,
         "generator": "ebook-translator/stage1",
         "exported_at": datetime.now().isoformat(timespec="seconds"),
-        "source_language": config.SOURCE_LANGUAGE,
-        "target_language": config.TARGET_LANGUAGE,
+        "source_language": getattr(ms, "source_language", "en"),
+        "target_language": target_lang,
         "unit_count": len(ms.all_units()),
     }
 
@@ -1071,7 +1123,8 @@ def verify_epub(path: Path, ms: Manuscript | None = None) -> dict[str, Any]:
                 if not text:
                     continue
                 result["toc_labels_total"] += 1
-                if _CJK_RE.search(text):
+                orig_label = "".join(label.itertext())
+                if bool(text.strip()) and text.strip() != orig_label.strip():
                     result["toc_labels"] += 1
     for name, data in entries.items():
         if name.lower().endswith((".xhtml", ".html", ".htm")):

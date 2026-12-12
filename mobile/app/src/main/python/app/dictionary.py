@@ -3,6 +3,11 @@
 English definitions come from Wiktionary's public REST API; a general Chinese
 translation comes from MyMemory. Both are keyless public services. Chinese
 selections are rejected before any network request.
+
+Stage 3 (Contract v3 §3.4): ``source_lang`` / ``target_lang`` are
+parameterized (default ``"auto"`` / ``"zh-Hans"``). BCP-47 codes are mapped to
+MyMemory/dictionary API codes, and CJK result checks use
+``languages.detect_script_match`` instead of a hardcoded Han regex.
 """
 from __future__ import annotations
 
@@ -12,6 +17,8 @@ from functools import lru_cache
 from urllib.parse import quote
 
 import httpx
+
+from . import languages
 
 _UA = "EbookTranslator/0.3 (reading dictionary)"
 _HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -36,6 +43,54 @@ _TARGETS = {
     "en": "en", "ja": "ja", "ko": "ko", "ru": "ru", "ar": "ar",
     "he": "he", "th": "th", "hi": "hi", "other": "en",
 }
+
+# BCP-47 -> MyMemory / dictionary API codes.
+_API_CODES = {
+    "zh-Hans": "zh-CN",
+    "zh-Hant": "zh-TW",
+    "zh-TW": "zh-TW",
+    "zh-HK": "zh-HK",
+}
+
+
+def _norm(lang: str | None, default: str = "zh-Hans") -> str:
+    try:
+        return languages.normalize_code(lang or default)
+    except Exception:
+        return default
+
+
+def _api_code(lang: str) -> str:
+    code = _norm(lang)
+    if code in _API_CODES:
+        return _API_CODES[code]
+    try:
+        profile = languages.target_profile(code)
+        return str(profile.get("wiki_code") or profile.get("bcp47") or code)
+    except Exception:
+        return code
+
+
+def _label_for(lang: str) -> str:
+    code = _norm(lang)
+    base = code.split("-")[0].lower()
+    if base in _LABELS:
+        return _LABELS[base]
+    try:
+        profile = languages.target_profile(code)
+        name = profile.get("name_zh") or profile.get("label")
+        if name:
+            return str(name)
+    except Exception:
+        pass
+    return _LABELS.get("other", "其他语言")
+
+
+def _matches_script(text: str, lang: str) -> bool:
+    try:
+        return bool(languages.detect_script_match(text, lang))
+    except Exception:
+        return False
 
 
 def detect_language(text: str) -> str:
@@ -87,12 +142,14 @@ def _definitions(word: str) -> list[dict[str, str]]:
     return out
 
 
-def _translate(word: str, language: str) -> tuple[str, str]:
-    """Return (Chinese translation, detected language)."""
+def _translate(word: str, language: str,
+               target_lang: str = "zh-Hans") -> tuple[str, str]:
+    """Return (translation, detected language)."""
+    target = _api_code(target_lang)
     try:
         resp = httpx.get(
             "https://api.mymemory.translated.net/get",
-            params={"q": word, "langpair": "Autodetect|zh-CN"},
+            params={"q": word, "langpair": "Autodetect|" + target},
             headers={"User-Agent": _UA},
             timeout=10,
         )
@@ -137,15 +194,17 @@ _SHORT = {
 }
 
 
-def _dict_labels(language: str) -> tuple[str, str]:
+def _dict_labels(language: str, target_lang: str = "zh-Hans") -> tuple[str, str]:
     short = _SHORT.get(language, "外")
+    tgt_short = _SHORT.get(_norm(target_lang).split("-")[0].lower(), "汉")
     if language == "en":
-        return "英文词典", "英汉词典"
-    return short + "英词典", short + "汉词典"
+        return "英文词典", f"英{tgt_short}词典"
+    return short + "英词典", short + tgt_short + "词典"
 
 
 @lru_cache(maxsize=256)
-def lookup(word: str, mode: str = "definition") -> dict:
+def _lookup_cached(word: str, mode: str, source_lang: str,
+                   target_lang: str) -> dict:
     word = (word or "").strip()
     if not word:
         raise ValueError("没有选中词语")
@@ -156,6 +215,8 @@ def lookup(word: str, mode: str = "definition") -> dict:
     if language == "zh":
         raise ValueError("中文不需要查询")
 
+    target = _norm(target_lang)
+
     if mode == "definition":
         # 英文词典；非英语先走“法语→英语”等双语路径，再查英文释义。
         english, detected = _translate_to(word, "en")
@@ -165,11 +226,11 @@ def lookup(word: str, mode: str = "definition") -> dict:
         definitions = _definitions((headword or word).lower()) or _definitions(headword or word)
         if not definitions:
             raise RuntimeError("没有找到这个词的英文释义，请检查拼写")
-        definition_label, chinese_label = _dict_labels(language)
+        definition_label, chinese_label = _dict_labels(language, target)
         return {
             "word": word,
             "language": language,
-            "language_label": _LABELS.get(language, "其他语言"),
+            "language_label": _label_for(language),
             "mode": "definition",
             "definition_label": definition_label,
             "chinese_label": chinese_label,
@@ -178,17 +239,20 @@ def lookup(word: str, mode: str = "definition") -> dict:
             "source": "Wiktionary" + ("" if language == "en" else " · MyMemory"),
         }
 
-    # 英汉/法汉/德汉等：直接给出中文释义。
-    translation, detected = _translate_to(word, "zh-CN")
+    # 英汉/法汉/德汉等：直接给出目标语言释义。
+    translation, detected = _translate_to(word, _api_code(target))
     if detected in _LABELS and detected != "other":
         language = detected
     if not translation:
-        raise RuntimeError("没有查到中文释义，请检查网络后重试")
-    definition_label, chinese_label = _dict_labels(language)
+        raise RuntimeError("没有查到释义，请检查网络后重试")
+    if not _matches_script(translation, target):
+        # 结果脚本与目标语言不符（例如 API 回退到英文），视为未命中。
+        raise RuntimeError("没有查到目标语言释义，请检查网络后重试")
+    definition_label, chinese_label = _dict_labels(language, target)
     return {
         "word": word,
         "language": language,
-        "language_label": _LABELS.get(language, "其他语言"),
+        "language_label": _label_for(language),
         "mode": "chinese",
         "definition_label": definition_label,
         "chinese_label": chinese_label,
@@ -196,3 +260,11 @@ def lookup(word: str, mode: str = "definition") -> dict:
         "definitions": [],
         "source": "MyMemory",
     }
+
+
+def lookup(word: str, mode: str = "definition",
+           source_lang: str = "auto",
+           target_lang: str = "zh-Hans") -> dict:
+    src = "auto" if not source_lang or str(source_lang).lower() == "auto" else _norm(source_lang)
+    tgt = _norm(target_lang)
+    return _lookup_cached((word or "").strip(), mode or "definition", src, tgt)

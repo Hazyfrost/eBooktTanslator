@@ -17,7 +17,14 @@ LANG_NAMES: dict[str, str] = {
     "en": "英语", "fr": "法语", "de": "德语", "es": "西班牙语",
     "it": "意大利语", "la": "拉丁语", "ru": "俄语", "el": "希腊语",
     "ar": "阿拉伯语", "ja": "日语", "ko": "韩语",
+    "zh-Hans": "简体中文", "zh-Hant": "繁体中文",
+    "zh-TW": "繁体中文（台湾）", "zh-HK": "繁体中文（香港）",
 }
+
+
+def lang_name(code: str) -> str:
+    """Chinese name for *code*; never raises for built-in or custom BCP-47."""
+    return LANG_NAMES.get(code) or languages.label(code)
 
 LANG_ALIASES: dict[str, tuple[str, ...]] = {
     "en": ("英语", "英文"), "fr": ("法语", "法文"), "de": ("德语", "德文"),
@@ -90,18 +97,28 @@ def term_matches(text: str) -> list[dict[str, str]]:
     return out
 
 
-def term_hint(text: str, policy: str = "keep_annotate") -> str:
+def _target_name(target_lang: str) -> str:
+    """Chinese name of the target language, e.g. 简体中文 / 繁体中文."""
+    try:
+        return str(languages.target_profile(target_lang)["name_zh"])
+    except Exception:
+        return "简体中文"
+
+
+def term_hint(text: str, policy: str = "keep_annotate",
+              target_lang: str = "zh-Hans") -> str:
     """Prompt block for known terms; the program owns the first annotation."""
     terms = term_matches(text)
     if not terms:
         return ""
+    name = _target_name(target_lang)
     lines = "；".join(f"{t['display']} = {t['target']}" for t in terms)
     if policy == "keep_annotate":
         return ("【常见外语术语固定译法】" + lines +
-                "。这些词必须直接译成中文，不能保留原文；"
+                f"。这些词必须直接译成{name}，不能保留原文；"
                 "全书第一次出现时由程序统一补「语种：原文」括注，模型不要自行括注。")
     return ("【常见外语术语固定译法】" + lines +
-            "。这些词必须直接译成中文，不得保留原文或改译。")
+            f"。这些词必须直接译成{name}，不得保留原文或改译。")
 
 
 def _remove_term_annotations(text: str, display: str) -> str:
@@ -281,8 +298,13 @@ def detect_spans(text: str, source_lang: str = "en") -> list[dict[str, Any]]:
     text = str(text or "")
     if not text.strip():
         return []
+    # A Chinese source manuscript is not "foreign" to itself: Chinese text in
+    # it must never be flagged as an embedded foreign snippet.
+    chinese_source = languages.is_chinese_variant(source_lang)
     found: list[dict[str, Any]] = []
     for code, rx in _SCRIPT_PATTERNS:
+        if chinese_source and languages.is_chinese_variant(code):
+            continue
         for m in rx.finditer(text):
             raw = m.group(0).strip()
             if not raw:
@@ -290,7 +312,7 @@ def detect_spans(text: str, source_lang: str = "en") -> list[dict[str, Any]]:
             if code not in {"ja", "ko"} and len(raw) < 2:
                 continue
             found.append({"start": m.start(), "end": m.end(), "text": raw,
-                          "lang": LANG_NAMES[code], "code": code})
+                          "lang": lang_name(code), "code": code})
     pos = 0
     for part in _CHUNK_SPLIT_RE.split(text):
         start = pos
@@ -310,7 +332,7 @@ def detect_spans(text: str, source_lang: str = "en") -> list[dict[str, Any]]:
         if len(raw) < 2:
             continue
         found.append({"start": start + a, "end": start + b, "text": raw,
-                      "lang": LANG_NAMES[code], "code": code})
+                      "lang": lang_name(code), "code": code})
     found.sort(key=lambda h: h["start"])
     merged: list[dict[str, Any]] = []
     for hit in found:
@@ -326,16 +348,18 @@ def detect_spans(text: str, source_lang: str = "en") -> list[dict[str, Any]]:
 
 
 def prompt_hint(text: str, source_lang: str = "en", limit: int = 6,
-                policy: str = "keep_annotate") -> str:
+                policy: str = "keep_annotate",
+                target_lang: str = "zh-Hans") -> str:
     if policy != "keep_annotate":
         return ""
     spans = detect_spans(text, source_lang)[:max(1, int(limit or 6))]
     if not spans:
         return ""
+    name = _target_name(target_lang)
     listed = "；".join(f"「{s['text']}」（{s['lang']}）" for s in spans)
     return (
         "【非主语言片段（重要）】本段检测到与源语言不同的文字：" + listed + "。\n"
-        "这些片段必须直接译成简体中文，不能把外文原样留在正文里；"
+        f"这些片段必须直接译成{name}，不能把外文原样留在正文里；"
         "全书第一次出现时，在中文译法后用全角括号注明「语种：原文」，"
         "后续再出现只写中文、不再括注；整句也按同样方式处理。"
         "不要把外文当成源语言整句照抄，不要删除，也不要用 ⟪T:⟫ 标记外语；"
@@ -344,9 +368,15 @@ def prompt_hint(text: str, source_lang: str = "en", limit: int = 6,
 
 
 def qa_hints(source: str, translation: str,
-             source_lang: str = "en") -> list[dict[str, Any]]:
+             source_lang: str = "en",
+             target_lang: str = "zh-Hans") -> list[dict[str, Any]]:
     """Return report-only hints; never changes the translation."""
     out: list[dict[str, Any]] = []
+    # Chinese-to-Chinese work (or same-language work) has no foreign snippets.
+    if (languages.is_chinese_script_pair(source_lang, target_lang)
+            or languages.normalize_code(source_lang)
+            == languages.normalize_code(target_lang)):
+        return out
     dst = str(translation or "")
     for span in detect_spans(source, source_lang):
         raw = span["text"]
@@ -389,7 +419,7 @@ def _frequent_candidates(text: str, source_lang: str) -> list[dict[str, Any]]:
             for m in re.finditer(r"(?<![\w])" + re.escape(word) + r"(?![\w])",
                                  text, re.IGNORECASE):
                 out.append({"start": m.start(), "end": m.end(),
-                            "text": m.group(0), "lang": LANG_NAMES.get(code, ""),
+                            "text": m.group(0), "lang": lang_name(code),
                             "code": code})
     for term in COMMON_TERMS:
         for m in re.finditer(r"(?<![\w])" + re.escape(term) + r"(?![\w])",
@@ -397,7 +427,7 @@ def _frequent_candidates(text: str, source_lang: str) -> list[dict[str, Any]]:
             code = _COMMON_LANG.get(term.casefold(), "")
             if code:
                 out.append({"start": m.start(), "end": m.end(),
-                            "text": m.group(0), "lang": LANG_NAMES.get(code, ""),
+                            "text": m.group(0), "lang": lang_name(code),
                             "code": code})
     return out
 
@@ -434,14 +464,16 @@ def collect_frequent(ms: Any, min_count: int = 3, limit: int = 40,
 
 
 def translate_frequent(terms: list[dict[str, Any]], adapter: Any,
-                       cancel: Any = None) -> list[dict[str, Any]]:
+                       cancel: Any = None,
+                       target_lang: str = "zh-Hans") -> list[dict[str, Any]]:
     """Ask the model once for Chinese renderings of recurring foreign spans."""
     if not terms:
         return []
     compact = [{"i": i, "source": t["source"], "language": t["lang"]}
                for i, t in enumerate(terms)]
-    system = ("你是术语译者。把用户给出的每个外语词或短语译成自然、准确的简体中文。"
-              "只输出 JSON：{\"terms\":[{\"i\":0,\"target\":\"中文译法\"}]}。"
+    system = ("你是术语译者。把用户给出的每个外语词或短语译成自然、准确的"
+              + _target_name(target_lang) + "。"
+              "只输出 JSON：{\"terms\":[{\"i\":0,\"target\":\"译法\"}]}。"
               "不要解释，不要遗漏条目。")
     user = "请翻译：\n" + json.dumps(compact, ensure_ascii=False)
     rows: list[Any] = []

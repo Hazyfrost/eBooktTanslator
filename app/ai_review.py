@@ -648,6 +648,82 @@ def apply_issue(book_id: str, issue_id: str, text: str,
             "translation": unit.translation_plain()}
 
 
+def apply_issue_batch(book_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Apply many pre-approved replacements with a single manuscript load/save.
+
+    The one-click "auto accept reliable suggestions" flow used to call
+    :func:`apply_issue` once per issue, which re-parsed and re-serialised the
+    entire manuscript every time (O(N × book size)). On mobile this cost several
+    seconds per item. This variant loads the manuscript and settings once,
+    applies every replacement in memory, then saves once.
+    """
+    if not store.p_manuscript(book_id).exists():
+        raise ValueError("项目不存在")
+    ms = store.load_manuscript(book_id)
+    try:
+        settings = store.load_settings(book_id)
+    except Exception:
+        settings = None
+    _tgt = _resolve_target_lang(ms, settings)
+
+    data = store.read_json(_path(book_id), {})
+    if not isinstance(data, dict):
+        data = {}
+    issues = list(data.get("issues") or [])
+    by_id = {str(x.get("id") or ""): x for x in issues if isinstance(x, dict)}
+
+    applied: list[str] = []
+    failed: list[dict[str, str]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        issue_id = str(item.get("issue_id") or "")
+        issue = by_id.get(issue_id)
+        if issue is None:
+            failed.append({"issue_id": issue_id, "error": "审阅问题不存在或已过期"})
+            continue
+        if issue.get("resolved"):
+            continue
+        unit_id = str(issue.get("unit_id") or "")
+        unit = ms.unit(unit_id) if unit_id else None
+        if unit is None:
+            failed.append({"issue_id": issue_id, "error": "找不到对应段落"})
+            continue
+        replacement = str(item.get("text") or "").strip()
+        if not replacement:
+            # Reliable issues always carry a replacement. Do not pay for an LLM
+            # round-trip here; surface it so the caller can use manual edit.
+            failed.append({"issue_id": issue_id, "error": "缺少替换译文，请使用人工修改"})
+            continue
+        mode = str(item.get("mode") or "adopt")
+        if mode == "adopt":
+            _src_text = str(unit.source_plain() or "").strip()
+            if not languages.detect_script_match(replacement, _tgt):
+                failed.append({"issue_id": issue_id, "error": "替换译文与目标语言不符"})
+                continue
+            if _src_text and replacement == _src_text and len(replacement) > 20:
+                failed.append({"issue_id": issue_id, "error": "替换译文与原文相同"})
+                continue
+        try:
+            _write_plain_translation(unit, replacement)
+        except ValueError as exc:
+            failed.append({"issue_id": issue_id, "error": str(exc)})
+            continue
+        issue["replacement"] = replacement
+        issue.update({"resolved": True, "resolved_by": mode,
+                      "resolved_at": datetime.now().isoformat(timespec="seconds")})
+        applied.append(issue_id)
+
+    if applied:
+        store.save_manuscript(ms)
+        data["issues"] = issues
+        with _REVIEW_LOCK:
+            store.save_json(_path(book_id), data)
+
+    return {"ok": True, "applied": len(applied), "failed": failed,
+            "applied_ids": applied}
+
+
 def snapshot_batch(book_id: str) -> dict[str, Any]:
     if not store.p_manuscript(book_id).exists():
         raise ValueError("项目不存在")

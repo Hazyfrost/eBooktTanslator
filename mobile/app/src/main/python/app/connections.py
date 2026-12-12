@@ -95,7 +95,7 @@ PROVIDERS: dict[str, dict[str, Any]] = {
         "label": "DeepSeek 官方",
         "base_url": "https://api.deepseek.com/v1",
         "note": "书稿发送至 api.deepseek.com；当前官方模型不支持图片输入。",
-        "models": ["deepseek-flash", "deepseek-v4-pro"],
+        "models": ["deepseek-chat", "deepseek-reasoner"],
         "group": "国内官方",
     },
     "moonshot": {
@@ -236,10 +236,10 @@ def provider_model_hint(provider: str, model: str) -> str:
         if "/" in model:
             return (f"DeepSeek 官方接口的模型名不带厂商前缀；`{model}` 是 OpenRouter 的写法。"
                     "请把服务商切换为 OpenRouter，或改用 deepseek-chat / deepseek-reasoner。")
-        official = {"deepseek-chat", "deepseek-reasoner", "deepseek-flash", "deepseek-v4-pro"}
+        official = {"deepseek-chat", "deepseek-reasoner"}
         if low.startswith("deepseek") and low not in official:
             return (f"`{model}` 不是 DeepSeek 官方模型名（当前官方目录为 "
-                    "deepseek-flash / deepseek-v4-pro）。"
+                    "deepseek-chat / deepseek-reasoner）。"
                     f"若它来自 OpenRouter，请切换服务商并把模型写成 deepseek/{low}。")
     if provider == "openrouter" and "/" not in model:
         return (f"OpenRouter 的模型名需要厂商前缀，例如 deepseek/{low} 或 openai/{low}。")
@@ -779,10 +779,13 @@ def fetch_models(force: bool = False) -> dict[str, Any]:
     base = normalize_base_url(e["base_url"])
     preset = PROVIDERS[provider]["models"]
     cache = _read_json(p_models_cache(), {})
-    cache_key = f"{provider}|{base}"
+    key_tag = hashlib.sha1((e["api_key"] or "").encode("utf-8")).hexdigest()[:8]
+    cache_key = f"{provider}|{base}|{key_tag}"
     cached = {}
     if isinstance(cache, dict):
-        cached = cache.get(cache_key) or cache.get(base) or {}
+        cached = cache.get(cache_key) or {}
+        if not cached and not e["api_key"]:
+            cached = cache.get(base) or {}
     if cached.get("models") and not force and time.time() - cached.get("ts", 0) < 1800:
         return {"models": cached["models"], "source": "cache", "error": "",
                 "count": len(cached["models"])}

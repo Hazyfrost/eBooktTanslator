@@ -12,18 +12,29 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from . import config, store
+from . import config, store, languages
 
 CACHE_DIR = config.DATA_DIR / "alignment_cache"
-CACHE_VERSION = "align-v3"
+CACHE_VERSION = "align-v4"
 _LOCK = threading.RLock()
 _MAX_FILES = 24
 
 
+def _norm_lang(lang: str) -> str:
+    if not lang:
+        return ""
+    try:
+        return languages.normalize_code(lang)
+    except Exception:
+        return lang
+
+
 def key(reference_text: str, source_text: str, terms: dict[str, str] | None,
-        limit: int) -> str:
+        limit: int, source_lang: str = "", target_lang: str = "") -> str:
     raw = json.dumps({
         "version": CACHE_VERSION, "limit": limit,
+        "source_lang": _norm_lang(source_lang),
+        "target_lang": _norm_lang(target_lang),
         "terms": sorted((terms or {}).items()),
         "reference": reference_text, "source": source_text,
     }, ensure_ascii=False, sort_keys=True)

@@ -554,7 +554,7 @@ try:
 
     @router.post("/api/pdf-ocr/runtime")
     def post_runtime(req: _RuntimePatch) -> dict[str, Any]:
-        patch = {k: v for k, v in req.model_dump().items() if v is not None}
+        patch = {k: v for k, v in req.dict().items() if v is not None}
         save_config(patch)
         return _runtime_status()
 

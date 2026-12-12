@@ -34,6 +34,7 @@ import atexit
 import argparse
 import json
 import os
+import platform
 import shutil
 import signal
 import socket
@@ -52,6 +53,11 @@ LOG_NAME = "launcher.log"
 SERVER_LOG_NAME = "server.log"
 SELFTEST_NAME = "launcher_selftest.json"
 TRAY_TIMEOUT = 10.0
+
+# Python bootstrap: what to fetch when the machine has no Python at all.
+PYTHON_VERSION = "3.13.6"
+PYTHON_INSTALL_DIR_TAG = "Python" + "".join(PYTHON_VERSION.split(".")[:2])
+MIN_INSTALLER_BYTES = 5_000_000
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -255,15 +261,23 @@ def ensure_medium_integrity(path: Path | str) -> None:
 
 
 def python_candidates(root: Path) -> list[str]:
+    """Every interpreter worth probing: local venvs, python.org per-user
+    installs, the ``py`` launcher, and ``python``/``python3`` on PATH."""
     out: list[str] = []
     env = os.getenv("ET_PYTHON", "").strip().strip('"')
     if env:
         out.append(env)
     out.append(str(root / ".venv" / "Scripts" / "python.exe"))
     out.append(str(root / "venv" / "Scripts" / "python.exe"))
-    which = shutil.which("python") or shutil.which("python3")
-    if which:
-        out.append(which)
+    local = os.getenv("LOCALAPPDATA", "")
+    if local:
+        base = Path(local) / "Programs" / "Python"
+        for sub in ("Python313", "Python312", "Python311"):
+            out.append(str(base / sub / "python.exe"))
+    for name in ("py", "python", "python3"):
+        which = shutil.which(name)
+        if which:
+            out.append(which)
     seen: set[str] = set()
     uniq: list[str] = []
     for p in out:
@@ -294,6 +308,207 @@ def find_python(root: Path) -> str:
         except Exception:
             continue
     return ""
+
+
+def find_bare_python(root: Path) -> str:
+    """First interpreter that can run Python itself (deps not required).
+
+    Used to tell apart "Python is not installed" from "Python exists but the
+    workbench dependencies are missing".
+    """
+    probe = "import sys; print(sys.version.split()[0])"
+    for cand in python_candidates(root):
+        if not Path(cand).is_file():
+            continue
+        try:
+            r = subprocess.run(
+                [cand, "-c", probe],
+                cwd=str(root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+                text=True,
+                creationflags=_NO_WINDOW,
+            )
+            if r.returncode == 0 and (r.stdout or "").strip():
+                return cand
+        except Exception:
+            continue
+    return ""
+
+
+def ask_yes_no(text: str, title: str = APP_TITLE) -> bool:
+    """Win32 Yes/No message box; returns True on Yes (False anywhere else)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.MessageBoxW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                  ctypes.c_wchar_p, ctypes.c_uint]
+        u.MessageBoxW.restype = ctypes.c_int
+        MB_YESNO = 0x4
+        MB_ICONWARNING = 0x30
+        IDYES = 6
+        return u.MessageBoxW(None, text, title, MB_YESNO | MB_ICONWARNING) == IDYES
+    except Exception:
+        return False
+
+
+def _installer_arch() -> str:
+    mach = (os.environ.get("PROCESSOR_ARCHITECTURE", "") or platform.machine()).upper()
+    return "arm64" if mach in ("ARM64", "AARCH64") else "amd64"
+
+
+def _download_python_installer() -> Path | None:
+    """Download the official python.org installer to %TEMP%; None on failure."""
+    arch = _installer_arch()
+    basename = f"python-{PYTHON_VERSION}-{arch}.exe"
+    url = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/{basename}"
+    dest = Path(os.environ.get("TEMP", ".")) / basename
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    try:
+        with urllib.request.urlopen(url, timeout=120) as r:
+            got = 0
+            with tmp.open("wb") as f:
+                while True:
+                    chunk = r.read(1 << 16)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    got += len(chunk)
+        if got < MIN_INSTALLER_BYTES:
+            tmp.unlink(missing_ok=True)
+            return None
+        if dest.exists():
+            dest.unlink(missing_ok=True)
+        tmp.rename(dest)
+        return dest
+    except Exception:
+        return None
+
+
+def _newly_installed_python() -> str:
+    """Locate the python.exe written by the silent per-user install."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        p = Path(local) / "Programs" / "Python" / PYTHON_INSTALL_DIR_TAG / "python.exe"
+        if p.is_file():
+            return str(p)
+    for name in ("py", "python", "python3"):
+        w = shutil.which(name)
+        if w and Path(w).is_file():
+            return w
+    return ""
+
+
+def _install_python(installer: Path) -> str:
+    """Silently install the downloaded Python; return the new interpreter or ''."""
+    try:
+        subprocess.run(
+            [str(installer), "/quiet", "InstallAllUsers=0", "PrependPath=1",
+             "Include_launcher=1", "Include_pip=1", "Include_test=0",
+             "Include_doc=0", "Shortcuts=0"],
+            check=False, timeout=900, creationflags=_NO_WINDOW)
+    except Exception:
+        pass
+    try:
+        installer.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return _newly_installed_python()
+
+
+def _bootstrap_venv(root: Path, python: str) -> bool:
+    """Create .venv and install requirements.txt (the 首次安装依赖.bat job)."""
+    venv_py = root / ".venv" / "Scripts" / "python.exe"
+    if not venv_py.is_file():
+        r = subprocess.run(
+            [python, "-m", "venv", str(root / ".venv")],
+            cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=300, creationflags=_NO_WINDOW)
+        if r.returncode != 0 or not venv_py.is_file():
+            return False
+    req = root / "requirements.txt"
+    if not req.is_file():
+        return False
+    r = subprocess.run(
+        [str(venv_py), "-m", "pip", "install", "--disable-pip-version-check",
+         "-r", str(req)],
+        cwd=str(root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=1800, creationflags=_NO_WINDOW)
+    return r.returncode == 0
+
+
+def ensure_python(root: Path, interactive: bool) -> str:
+    """Return a deps-ready interpreter; auto-install Python + deps if approved.
+
+    When ``interactive`` is False this only reports the existing interpreter
+    (or ''); the caller handles the explanation.
+    """
+    existing = find_python(root)
+    if existing:
+        return existing
+    if not interactive:
+        return ""
+
+    if find_bare_python(root):
+        message_box(
+            "检测到 Python，但缺少翻译台依赖（fastapi / uvicorn 等）。\n\n"
+            "请先运行项目目录中的「首次安装依赖.bat」，\n"
+            "或手动执行：python -m pip install -r requirements.txt",
+            error=True)
+        return ""
+
+    if not ask_yes_no(
+            "未检测到 Python 环境。\n\n"
+            f"是否自动下载并安装 Python {PYTHON_VERSION}（约 25 MB）？\n"
+            "安装完成后会自动配置依赖并启动翻译台。"):
+        message_box(
+            "已取消。\n\n"
+            "请手动安装 Python 3.13（勾选 “Add python.exe to PATH”），\n"
+            "然后运行项目目录中的「首次安装依赖.bat」。",
+            error=True)
+        return ""
+
+    message_box(f"开始下载并安装 Python {PYTHON_VERSION}，请稍候……")
+    installer = _download_python_installer()
+    if installer is None:
+        message_box(
+            "下载 Python 安装包失败（可能无网络）。\n\n"
+            "请到 python.org 手动安装 Python 3.13，\n"
+            "然后运行项目目录中的「首次安装依赖.bat」。",
+            error=True)
+        return ""
+    new_py = _install_python(installer)
+    if not new_py:
+        message_box(
+            "Python 安装未完成。\n\n"
+            "请到 python.org 手动安装 Python 3.13，\n"
+            "然后运行项目目录中的「首次安装依赖.bat」。",
+            error=True)
+        return ""
+
+    message_box(
+        "Python 安装完成。\n\n"
+        "正在创建虚拟环境并安装依赖，可能需要几分钟，请耐心等待……")
+    if not _bootstrap_venv(root, new_py):
+        message_box(
+            "依赖安装未完成。\n\n"
+            "请手动运行项目目录中的「首次安装依赖.bat」完成安装。",
+            error=True)
+        return ""
+
+    python = find_python(root)
+    if not python:
+        message_box(
+            "环境配置完成，但启动检查未通过。\n\n"
+            "请运行项目目录中的「首次安装依赖.bat」后重试。",
+            error=True)
+        return ""
+    message_box("环境配置完成，即将启动翻译台。")
+    return python
 
 
 class Workbench:
@@ -361,8 +576,8 @@ class Workbench:
             self.mode = "error"
             self.message = (
                 "没有找到装好依赖的 Python 解释器。\n"
-                "请在项目目录执行：.venv\\Scripts\\python.exe -m pip install -r requirements.txt\n"
-                "或用 ET_PYTHON 指定解释器路径。"
+                "请先运行项目目录中的「首次安装依赖.bat」安装依赖，\n"
+                "或用 ET_PYTHON 指定已装好依赖的解释器路径。"
             )
             self.note(self.message)
             return False
@@ -936,7 +1151,12 @@ def main() -> int:
             message_box(text, error=True)
         return 1
 
-    python = find_python(root)
+    interactive = (not args.self_test) and (os.getenv("ET_LAUNCHER_UI", "1") != "0")
+    python = ensure_python(root, interactive)
+    if not python and interactive:
+        # ensure_python already explained the situation to the user.
+        return 1
+
     wb = Workbench(root, python, host, port)
     atexit.register(wb.stop)
     wb.note(

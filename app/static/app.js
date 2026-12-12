@@ -6974,10 +6974,10 @@ function renderAiReview(data) {
   const allButton = $("btnAiAdoptAll");
   if (allButton) {
     allButton.hidden = running || !unresolved.length;
-    allButton.disabled = AI_BATCH_RUNNING || !reliable.length;
+    allButton.disabled = AI_BATCH_RUNNING || !unresolved.length;
     allButton.textContent = AI_BATCH_RUNNING
-      ? "正在自动接受可靠建议…"
-      : "自动接受可靠建议（" + reliable.length + "）";
+      ? "正在接受全部建议…"
+      : "一键接受全部（" + unresolved.length + "）";
   }
   const filters = $("aiReviewFilters");
   if (filters) {
@@ -7220,48 +7220,35 @@ async function adoptAiIssue(index) {
 
 async function adoptAllAiIssues() {
   const unresolved = (AI_REVIEW_DATA.issues || []).filter((x) => !x.resolved);
-  const list = unresolved.filter((x) => !!x.reliable);
+  const list = unresolved;
   if (!list.length || AI_BATCH_RUNNING) return;
-  const kept = unresolved.length - list.length;
   const ok = typeof showAppConfirm === "function"
-    ? await showAppConfirm("自动接受可靠建议",
-        "将自动采纳 " + list.length + " 条可靠建议；其余 " + kept +
-        " 条（逻辑、自相矛盾、指代、否定/条件等需要判断的类别）会保留，继续人工处理。",
-        "开始自动接受")
-    : confirm("将自动接受 " + list.length + " 条可靠建议，继续吗？");
+    ? await showAppConfirm("一键接受全部建议",
+        "将自动采纳全部 " + list.length + " 条待处理建议。",
+        "开始接受")
+    : confirm("将自动接受全部 " + list.length + " 条待处理建议，继续吗？");
   if (!ok) return;
   AI_BATCH_RUNNING = true;
   const button = $("btnAiAdoptAll");
-  if (button) { button.disabled = true; button.hidden = false; button.textContent = "正在创建回滚点…"; }
+  if (button) { button.disabled = true; button.hidden = false; button.textContent = "正在自动接受 " + list.length + " 条…"; }
+  let applied = 0;
+  let failed = [];
   try {
-    await post(aiReviewUrl() + "/snapshot", {});
+    const res = await post(aiReviewUrl() + "/apply-batch",
+      {items: list.map((x) => ({issue_id: x.id, text: x.replacement || "", mode: "adopt"}))});
+    applied = Number((res && res.applied) || 0);
+    failed = (res && res.failed) || [];
   } catch (e) {
-    AI_BATCH_RUNNING = false;
-    if (button) { button.disabled = false; button.textContent = "采纳高可信度建议"; }
-    alert("批量采纳失败：无法创建回滚快照\n" + e.message);
-    return;
-  }
-  let done = 0;
-  const failed = [];
-  for (const issue of list) {
-    if (button) button.textContent = "正在自动接受 " + (done + 1) + "/" + list.length + "…";
-    try {
-      await post(aiReviewUrl() + "/apply",
-        {issue_id: issue.id, text: issue.replacement || "", mode: "adopt", snapshot: false});
-      issue.resolved = true;
-      issue.resolved_by = "adopt";
-      done += 1;
-    } catch (e) {
-      failed.push((issue.unit_id || issue.id) + "：" + e.message);
-    }
+    failed = [{error: e.message}];
   }
   AI_BATCH_RUNNING = false;
   await loadAiReview();
   await loadUnits();
   if (failed.length) {
-    alert("批量采纳完成 " + done + "/" + list.length + " 条；失败：\n" + failed.slice(0, 5).join("\n"));
+    alert("批量采纳完成 " + applied + "/" + list.length + " 条；失败：\n" +
+      failed.slice(0, 5).map((f) => (f.issue_id ? f.issue_id + "：" : "") + (f.error || "")).join("\n"));
   } else if (button) {
-    button.textContent = "已自动接受 " + done + " 条";
+    button.textContent = "已自动接受 " + applied + " 条";
   }
 }
 

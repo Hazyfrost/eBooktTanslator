@@ -48,8 +48,18 @@ LATIN_NAME_RE = re.compile(
 TAG_RE = re.compile(r"<[^>]+>")
 SPACE_RE = re.compile(r"\s+")
 
+def wiki_api(wiki_code: str = "zh") -> str:
+    """API endpoint for a Wikipedia edition (Contract v3 §3.6).
+
+    ``wiki_code`` comes from ``languages.target_profile(...)["wiki_code"]``, so
+    a non-Chinese target (fr/de/ja/ko/custom BCP-47) queries its own edition
+    instead of the hardcoded Chinese one.
+    """
+    return f"https://{wiki_code or 'zh'}.wikipedia.org/w/api.php"
+
+
 ENWIKI = "https://en.wikipedia.org/w/api.php"
-ZHWIKI = "https://zh.wikipedia.org/w/api.php"
+ZHWIKI = wiki_api("zh")
 WIKIDATA = "https://www.wikidata.org/w/api.php"
 WEB_SEARCHES = (
     ("DuckDuckGo", "https://html.duckduckgo.com/html/", "q"),
@@ -400,13 +410,19 @@ def strip_possessive(name: str) -> str:
     return POSSESSIVE_RE.sub("", text).strip(" \t-'’")
 
 
-def canonical_rendering(name: str) -> str:
+def canonical_rendering(name: str, target_lang: str = "zh-Hans") -> str:
     """Local dictionary / standard rendering, or empty when unknown.
 
     The group-label dictionary comes first: "Athenian" is 「雅典人」 and
     "Republican" is 「共和党人」, never the place or a person that Wikipedia
     might redirect to. Both tables resolve locally before any network call.
+
+    Contract v3 §3.6: both tables are *Chinese* transliteration tables, so
+    they are skipped entirely for a non-Chinese target language -- otherwise a
+    French/German/Japanese project would be handed Chinese renderings.
     """
+    if not languages.is_chinese_variant(target_lang):
+        return ""
     key = re.sub(r"\s+", " ", strip_possessive(name).lower())
     return PEOPLE_LABEL_ZH.get(key, "") or CANONICAL_ZH.get(key, "")
 
@@ -713,12 +729,21 @@ def person_aliases(candidates: list[str]) -> set[str]:
     return out
 
 
-def _clean_zh(title: str) -> str:
+def _clean_zh(title: str, target_lang: str = "zh-Hans") -> str:
+    """Normalise a wiki title into a rendering for ``target_lang``.
+
+    Contract v3 §3.6: the Han-only shape check is a *Chinese* rule. For a
+    non-Chinese target (fr/de/ja/ko/custom BCP-47) a Han-only regex would
+    reject every legitimate result, so the check is skipped and only the
+    length/emptiness guard remains.
+    """
     t = html.unescape(str(title or ""))
     t = re.split(r"[（(]", t)[0].strip()
     t = re.sub(r"\s+", "", t)
     t = t.strip("·-—,，。")
-    if not t or not CJK_NAME_RE.fullmatch(t) or not (2 <= len(t) <= 20):
+    if not t or not (2 <= len(t) <= 20):
+        return ""
+    if languages.is_chinese_variant(target_lang) and not CJK_NAME_RE.fullmatch(t):
         return ""
     return t
 
@@ -732,23 +757,28 @@ def _get_json(client: httpx.Client, url: str, params: dict[str, Any],
     return value if isinstance(value, dict) else None
 
 
-def _enwiki_langlink(client: httpx.Client, title: str, timeout: float) -> tuple[str, str] | None:
+def _enwiki_langlink(client: httpx.Client, title: str, timeout: float,
+                     target_lang: str = "zh-Hans") -> tuple[str, str] | None:
+    # Contract v3 §3.6: the langlink edition follows the project's target
+    # language instead of the hardcoded Chinese one.
+    wiki_code = languages.target_profile(target_lang)["wiki_code"]
     data = _get_json(client, ENWIKI, {
         "action": "query", "titles": title, "prop": "langlinks",
-        "lllang": "zh", "redirects": 1, "format": "json",
+        "lllang": wiki_code, "redirects": 1, "format": "json",
     }, timeout)
     if not data:
         return None
     for page in (data.get("query", {}).get("pages", {}) or {}).values():
         for link in (page.get("langlinks") or []):
-            zh = _clean_zh(link.get("*", ""))
+            zh = _clean_zh(link.get("*", ""), target_lang)
             if zh:
                 return zh, str(link.get("*", ""))
     return None
 
 
-def _try_enwiki(client: httpx.Client, name: str, timeout: float) -> tuple[str, str, str] | None:
-    hit = _enwiki_langlink(client, name, timeout)
+def _try_enwiki(client: httpx.Client, name: str, timeout: float,
+                target_lang: str = "zh-Hans") -> tuple[str, str, str] | None:
+    hit = _enwiki_langlink(client, name, timeout, target_lang)
     if hit:
         return hit[0], STATUS_LOCKED, f"英文维基跨语言链接 → {hit[1]}"
     # Exact-title lookup misses common variants ("Leon Trotsky" vs "Trotsky").
@@ -767,7 +797,7 @@ def _try_enwiki(client: httpx.Client, name: str, timeout: float) -> tuple[str, s
         low = title.lower()
         if name.lower() not in low and surname not in low:
             continue
-        hit = _enwiki_langlink(client, title, timeout)
+        hit = _enwiki_langlink(client, title, timeout, target_lang)
         if hit:
             return hit[0], STATUS_LOCKED, f"英文维基搜索「{title}」跨语言链接 → {hit[1]}"
     return None
@@ -883,7 +913,7 @@ def probe_wiki(timeout: float = 1.5) -> bool:
 
 
 def lookup(name: str, settings: Any, timeout: float = 4.0,
-           wiki_ok: bool = True) -> dict[str, Any]:
+           wiki_ok: bool = True, target_lang: str = "zh-Hans") -> dict[str, Any]:
     """Never raises; every failure degrades to 'keep the original spelling'."""
     started = time.monotonic()
     out: dict[str, Any] = {
@@ -897,7 +927,7 @@ def lookup(name: str, settings: Any, timeout: float = 4.0,
     # A reliable local rendering beats any network round trip: it is both
     # faster and immune to Wikipedia redirecting "Athenian" to the city
     # "Athens". This path sends nothing off the machine.
-    local = canonical_rendering(name)
+    local = canonical_rendering(name, target_lang)
     if local:
         out.update({
             "target": local, "status": STATUS_LOCKED, "origin": "canonical",
@@ -908,7 +938,7 @@ def lookup(name: str, settings: Any, timeout: float = 4.0,
     web_fallback = bool(getattr(settings, "names_web_fallback", False))
     if not wiki_ok and not web_fallback:
         out["query_sec"] = round(time.monotonic() - started, 3)
-        return _finalize(out, name)
+        return _finalize(out, name, target_lang)
     deadline = started + max(2.0, timeout) * 2.0
     attempts = 0
     try:
@@ -926,7 +956,10 @@ def lookup(name: str, settings: Any, timeout: float = 4.0,
                         break
                     attempts += 1
                     try:
-                        hit = fn(client, name, timeout)
+                        if fn is _try_enwiki:
+                            hit = fn(client, name, timeout, target_lang)
+                        else:
+                            hit = fn(client, name, timeout)
                     except Exception:
                         hit = None
                     if hit:
@@ -949,10 +982,11 @@ def lookup(name: str, settings: Any, timeout: float = 4.0,
         out["origin"] = "error"
     out["attempts"] = attempts
     out["query_sec"] = round(time.monotonic() - started, 3)
-    return _finalize(out, name)
+    return _finalize(out, name, target_lang)
 
 
-def _finalize(out: dict[str, Any], name: str) -> dict[str, Any]:
+def _finalize(out: dict[str, Any], name: str,
+              target_lang: str = "zh-Hans") -> dict[str, Any]:
     """Normalise granularity and regional variants, then apply the safe default."""
     if out.get("target"):
         shaped = shape_rendering(name, str(out["target"]))
@@ -960,7 +994,7 @@ def _finalize(out: dict[str, Any], name: str) -> dict[str, Any]:
             out["evidence"] = (str(out.get("evidence", "") or "")
                                + f"；原文只写了姓，按粒度取「{shaped}」").strip("；")
             out["target"] = shaped
-    canonical = canonical_rendering(name)
+    canonical = canonical_rendering(name, target_lang)
     if canonical and canonical != out.get("target"):
         if out.get("target"):
             out["evidence"] = (str(out.get("evidence", "") or "")
@@ -979,7 +1013,8 @@ def _finalize(out: dict[str, Any], name: str) -> dict[str, Any]:
     return out
 
 
-def _fallback_row(name: str, uid: str, origin: str) -> dict[str, Any]:
+def _fallback_row(name: str, uid: str, origin: str,
+                  target_lang: str = "zh-Hans") -> dict[str, Any]:
     row = {
         "source": name, "target": "", "status": STATUS_KEEP,
         "origin": origin, "evidence": "", "confidence": "none",

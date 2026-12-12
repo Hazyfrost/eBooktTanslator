@@ -5,7 +5,7 @@ import os
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, validator
 
 _IS_MOBILE = os.environ.get("ET_MOBILE") == "1"
 
@@ -335,22 +335,22 @@ class TranslationSettings(BaseModel):
     lexicon_max: int = 12
 
     # ---- Contract v1 §1.2 validators -------------------------------------
-    @field_validator("source_language", mode="before")
+    @validator("source_language", pre=True)
     @classmethod
     def _normalize_source_language(cls, value: Any) -> str:
         return normalize_source_language(value)
 
-    @field_validator("target_language", mode="before")
+    @validator("target_language", pre=True)
     @classmethod
     def _normalize_target_language(cls, value: Any) -> str:
         return normalize_target_language(value)
 
-    @field_validator("ui_language", mode="before")
+    @validator("ui_language", pre=True)
     @classmethod
     def _normalize_ui_language(cls, value: Any) -> str:
         return normalize_ui_language(value)
 
-    @field_validator("syntax_mode", mode="before")
+    @validator("syntax_mode", pre=True)
     @classmethod
     def _normalize_syntax_mode(cls, value: Any) -> str:
         # "chinese" -> "target_idiomatic", "source" -> "source_faithful".
@@ -361,7 +361,7 @@ class TranslationSettings(BaseModel):
         """Same contract as the module-level helper, reachable off the model."""
         return is_idiomatic_syntax(mode)
 
-    @field_validator("script_convert_mode", mode="before")
+    @validator("script_convert_mode", pre=True)
     @classmethod
     def _normalize_script_convert_mode(cls, value: Any) -> str:
         if value is None:
@@ -369,7 +369,7 @@ class TranslationSettings(BaseModel):
         key = str(value).strip().lower()
         return key if key in SCRIPT_CONVERT_MODES else DEFAULT_SCRIPT_CONVERT_MODE
 
-    @field_validator("preserve_source_terms", mode="before")
+    @validator("preserve_source_terms", pre=True)
     @classmethod
     def _normalize_preserve_source_terms(cls, value: Any) -> bool | None:
         if value is None or isinstance(value, bool):

@@ -671,9 +671,10 @@ class PdfOcrStartRequest(BaseModel):
     title: str = ""
     mode: Literal["auto", "local_gpu", "vision"] = "auto"
     ocr_model: str = "PP-OCRv6_medium"
-    dpi: int = 400
+    dpi: int = 250
     image_profile: str = "old_book"
     detect_spread: bool = True
+    use_mineru: bool = False
     preserve_pdf_layout: bool = False
     ai_correct: bool = False
     ai_notes: bool = False

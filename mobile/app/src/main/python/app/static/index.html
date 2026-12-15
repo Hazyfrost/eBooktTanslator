@@ -31,6 +31,7 @@
   }
 </style>
 <link rel="stylesheet" href="/static/style.css"/>
+<link rel="stylesheet" href="/static/pdf_ocr_ui.css"/>
 </head>
 <body>
 <div id="splash" class="splash loading" role="presentation" aria-hidden="true">
@@ -60,82 +61,6 @@
     </div>
     <span id="saveState" class="savestate"></span>
   </header>
-
-  <!-- ============ 手机端外壳 ============ -->
-  <button id="mobileHamburger" class="mobile-hamburger" type="button" title="打开菜单" aria-label="打开菜单">
-    <span></span><span></span><span></span>
-  </button>
-  <div id="mobileSidebarBackdrop" class="mobile-sidebar-backdrop" hidden></div>
-  <aside id="mobileSidebar" class="mobile-sidebar" hidden>
-    <div class="mobile-side-brand">
-      <img class="mobile-side-logo" src="/static/app-icon.png" alt="电子书翻译台"/>
-      <div class="mobile-side-brandtext">
-        <b>电子书翻译台</b>
-        <span id="mobileSideModel">已接入模型：读取中</span>
-      </div>
-    </div>
-    <div class="mobile-side-label">导航</div>
-    <nav class="mobile-navlist">
-      <button class="mobile-nav" data-mobile-nav="work">
-        <span class="mnav-icon"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg></span>
-        <span class="mnav-text">工作台</span>
-      </button>
-      <button class="mobile-nav" data-mobile-nav="templates">
-        <span class="mnav-icon"><svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h5M9 12h6M9 16h6"/></svg></span>
-        <span class="mnav-text">模板</span>
-      </button>
-      <button class="mobile-nav" data-mobile-nav="web">
-        <span class="mnav-icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></svg></span>
-        <span class="mnav-text">网页书导入</span>
-      </button>
-      <button class="mobile-nav" data-mobile-nav="pdfocr">
-        <span class="mnav-icon"><svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6M9 14h6M9 18h4"/></svg></span>
-        <span class="mnav-text">识别 PDF</span>
-      </button>
-      <button class="mobile-nav" data-mobile-nav="connect">
-        <span class="mnav-icon"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.5"/><circle cx="8" cy="17" r="2.5"/></svg></span>
-        <span class="mnav-text">连接与模型</span>
-      </button>
-    </nav>
-    <div class="mobile-side-foot">所有项目保存在本机</div>
-  </aside>
-
-  <div id="mobileHome" class="mobile-screen">
-    <section class="mobile-hero">
-      <div class="mobile-eyebrow">本地翻译工作台</div>
-      <h1 class="mobile-hero-title">从一本书开始</h1>
-      <p class="mobile-intro-text">先在「连接与模型」里连接电脑端并设置模型，然后在工作台导入文件并选择项目，填写要求和模板后开始翻译。翻译完成后需要进行通篇审阅和修订提高准确率。所有项目数据保存在本机。</p>
-      <div class="mobile-hero-chips">
-        <span id="mobileHomeModelChip" class="mobile-chip">模型读取中</span>
-        <span id="mobileHomeProjectChip" class="mobile-chip">0 个项目</span>
-      </div>
-      <div class="mobile-hero-actions">
-        <button id="mobileHomeStart" class="mobile-big-btn primary" type="button">进入工作台</button>
-        <button id="mobileHomeConnect" class="mobile-big-btn ghost" type="button">检查模型</button>
-      </div>
-    </section>
-    <section class="panel mobile-overview-card">
-      <h2>概览</h2>
-      <div id="mobileHomeOverview" class="conn-detail">正在读取状态…</div>
-    </section>
-  </div>
-
-  <div id="mobileResidueNav" class="mobile-residue-nav" hidden>
-    <button id="btnMobileResiduePrev" type="button">上一处</button>
-    <span id="mobileResidueMeta">标红</span>
-    <button id="btnMobileResidueNext" type="button">下一处</button>
-  </div>
-  <div id="mobileProjects" class="mobile-screen" hidden>
-    <div class="mobile-screen-head">
-      <div>
-        <h1 class="mobile-screen-title">本地项目</h1>
-        <p id="mobileProjectCount" class="mobile-screen-sub">所有数据保存在本机</p>
-      </div>
-      <button id="mobileProjectRefresh" class="mobile-icon-btn" type="button" title="刷新项目" aria-label="刷新项目">↻</button>
-    </div>
-    <div id="mobileProjectList" class="projects"></div>
-    <button id="mobileImportBtn" class="mobile-import-fab" type="button"><span class="fab-plus">＋</span> 导入文件</button>
-  </div>
 
   <!-- ============ 工作台 ============ -->
   <div class="body" id="viewWork">
@@ -169,7 +94,7 @@
         <h2>概览</h2>
         <div id="workConnDetail" class="conn-detail">正在读取状态…</div>
       </section>
-      <div id="empty" class="empty">先在连接与模型中设置好模型，然后再导入电子书文件，选择本地项目，给出要求和选择模板后开始翻译。翻译完成后需要进行通篇审阅和修订提高准确率。默认导出文件和源文件格式相同，如果要导出为其他格式需要安装 Calibre。目前只支持翻译为中文。</div>
+      <div id="empty" class="empty">先在连接与模型中设置好模型，然后再导入电子书文件，选择本地项目，给出要求和选择模板后开始翻译。翻译完成后需要进行通篇审阅和修订提高准确率。默认导出文件和源文件格式相同，如果要导出为其他格式需要安装 Calibre。支持多语种任意互译与简繁本地化。</div>
       <div id="workspace" hidden>
         <div class="bookbar">
           <div><strong id="bookTitle"></strong><span id="bookMeta" class="muted"></span></div>
@@ -207,10 +132,6 @@
         </section>
 
         <section id="tab-settings" class="tabpane">
-  <div id="mobilePrepareBar" class="mobile-bottom-bar">
-    <button id="mobilePrepareBack" class="mobile-big-btn ghost" type="button">← 返回文件选择</button>
-    <button id="mobileStartTranslate" class="mobile-big-btn primary" type="button">开始翻译</button>
-  </div>
   <div class="prep-subnav" id="prepSubnav">
     <span class="prep-slider" id="prepSlider"></span>
     <button class="prep-tab active" data-prep="requirements">翻译要求</button>
@@ -232,22 +153,59 @@
           <div class="grid2">
             <div class="panel">
               <h2>本次翻译要求</h2>
-              <label class="lbl">源语言（目标语言为中文，输出用字可在下方选择）</label>
-              <select id="sourceLanguage">
-                <option value="en">英语 English</option>
-                <option value="fr">法语 Français</option>
-                <option value="de">德语 Deutsch</option>
-                <option value="ru">俄语 Русский</option>
-                <option value="ja">日语 日本語</option>
-                <option value="it">意大利语 Italiano</option>
-                <option value="es">西班牙语 Español</option>
-              </select>
+              <label class="lbl">语言对（源语言 ⇄ 目标语言）</label>
+              <div class="lang-pair-bar">
+                <select id="sourceLanguage" class="lang-select">
+                  <option value="auto">自动检测</option>
+                  <option value="zh-Hans">简体中文</option>
+                  <option value="zh-Hant">繁體中文 繁體中文</option>
+                  <option value="zh-TW">繁體中文（台灣） 臺灣正體</option>
+                  <option value="zh-HK">繁體中文（香港） 香港繁體</option>
+                  <option value="en">英语 English</option>
+                  <option value="ja">日语 日本語</option>
+                  <option value="ko">韩语 한국어</option>
+                  <option value="fr">法语 Français</option>
+                  <option value="de">德语 Deutsch</option>
+                  <option value="es">西班牙语 Español</option>
+                  <option value="it">意大利语 Italiano</option>
+                  <option value="ru">俄语 Русский</option>
+                  <option value="custom">自定义代码…</option>
+                </select>
+                <input id="sourceLanguageCustom" type="text" class="lang-custom" placeholder="如 pt-BR" hidden/>
+                <button id="btnSwapLanguages" class="lang-swap-btn" type="button" title="交换源语言与目标语言">⇄</button>
+                <select id="targetLanguage" class="lang-select">
+                  <option value="zh-Hans" selected>简体中文</option>
+                  <option value="zh-Hant">繁體中文 繁體中文</option>
+                  <option value="zh-TW">繁體中文（台灣） 臺灣正體</option>
+                  <option value="zh-HK">繁體中文（香港） 香港繁體</option>
+                  <option value="en">英语 English</option>
+                  <option value="ja">日语 日本語</option>
+                  <option value="ko">韩语 한국어</option>
+                  <option value="fr">法语 Français</option>
+                  <option value="de">德语 Deutsch</option>
+                  <option value="es">西班牙语 Español</option>
+                  <option value="it">意大利语 Italiano</option>
+                  <option value="ru">俄语 Русский</option>
+                  <option value="custom">自定义代码…</option>
+                </select>
+                <input id="targetLanguageCustom" type="text" class="lang-custom" placeholder="如 pt-BR" hidden/>
+              </div>
+              <div id="scriptConvertBar" class="script-convert-bar" hidden>
+                <label class="lbl">字形转换方式</label>
+                <select id="scriptConvertMode">
+                  <option value="auto" selected>智能默认</option>
+                  <option value="llm">AI 语境本地化（字形+地域用词，防机械误替换）</option>
+                  <option value="opencc">本地 OpenCC 0-Token 纯字形（不改用词）</option>
+                </select>
+                <label class="check"><input id="preserveSourceTerms" type="checkbox"/> 保持源文本用词（繁→简默认开启，走 0-Token 纯字形）</label>
+                <p id="scriptConvertHint" class="cap">源语言与目标语言同为中文但字形不同时生效：默认按语境本地化，避免机械替换造成误改。</p>
+              </div>
               <div id="langNotice" class="notice" hidden></div>
               <label class="check"><input id="emotionTone" type="checkbox" checked/> 保留原文感情色彩</label>
               <label class="lbl">非主语言片段处理</label>
               <select id="foreignPolicy">
-                <option value="keep_annotate">外文直接译成中文，首次括注语种与原文（默认）</option>
-                <option value="translate_only">只译成中文，不留原文</option>
+                <option value="keep_annotate">外文直接译成目标语，首次括注语种与原文（默认）</option>
+                <option value="translate_only">只译成目标语，不留原文</option>
                 <option value="off">不启用专门规则</option>
               </select>
               <label class="lbl">输出中文用字</label>
@@ -292,7 +250,7 @@
                 <div><label class="lbl">文风</label><select id="draftStyle">
                   <option value="">不设置</option><option value="literal">严格直译</option><option value="balanced">直译为基准，适度意译</option><option value="popular">通俗性著作</option><option value="popular_science">科普性著作</option></select></div>
                 <div><label class="lbl">句法处理</label><select id="draftSyntax">
-                  <option value="">不设置</option><option value="chinese">中文句法重组</option><option value="source">保留源语序</option></select></div>
+                  <option value="">不设置</option><option value="target_idiomatic">目标语地道语序</option><option value="source_faithful">贴近原文结构</option></select></div>
               </div>
               <div class="row2">
                 <div><label class="lbl">修辞处理</label><select id="draftRhetoric">
@@ -303,6 +261,7 @@
               <div class="row2">
                 <div><label class="check"><input id="draftAnnot" type="checkbox" checked/> 难译词原词括注</label></div>
                 <div><label class="check"><input id="draftNames" type="checkbox" checked/> 人名首次括注原名</label></div>
+                <div><label class="check"><input id="crossTemplateRecall" type="checkbox" checked/> 翻译时自动按需借用其他模板局部技法（0 Token 路由）</label></div>
               </div>
               <label class="lbl">临时术语约定（每行 source =&gt; target）</label>
               <textarea id="draftGlossary" rows="3" placeholder="capital => 资本&#10;value-form => 价值形式"></textarea>
@@ -404,15 +363,6 @@
         
 
         <section id="tab-read" class="tabpane" hidden>
-  <div id="mobileReadActions" class="mobile-read-actions">
-    <button id="mobileReadPreview" class="mobile-big-btn primary" type="button">预览</button>
-    <button id="mobileReadImages" class="mobile-big-btn ghost" type="button">本书图片</button>
-    <button id="mobileReadTerms" class="mobile-big-btn ghost" type="button">术语对照表</button>
-  </div>
-  <div id="mobileReadBottom" class="mobile-bottom-bar">
-    <button id="mobileBackPrepare" class="mobile-big-btn ghost" type="button">返回准备阶段</button>
-    <button id="mobileGoExport" class="mobile-big-btn primary" type="button">导出</button>
-  </div>
   <div id="readProgress" class="read-progress" hidden>
     <div class="read-progress-head">
       <b id="readProgressText">翻译准备中…</b>
@@ -464,7 +414,7 @@
             <div class="panel" id="readPreviewPanel">
               <div class="preview-controls" id="previewControls">
               <h2>预览 <span id="readMeta" class="muted"></span>
-                <select id="previewChapter" class="preview-chapter" hidden title="选择章节跳转"></select>
+                                <select id="previewChapter" class="preview-chapter" hidden title="选择章节跳转"></select>
                 <button id="btnPrev" class="mini">上一页</button><button id="btnNext" class="mini">下一页</button>
                 <span class="read-fonts" id="readFontControls" aria-label="预览字号">
                   <span class="cap">字号</span>
@@ -489,6 +439,11 @@
                   <option value="translation">仅译文</option>
                 </select>
                 <button id="btnReadSearch" class="mini">搜索</button>
+                <span id="residueNav" class="residue-nav" hidden>
+                  <button id="btnResiduePrev" class="mini" type="button">上一处</button>
+                  <span id="residueMeta" class="cap" title="待人工解决问题的段落已经标红"></span>
+                  <button id="btnResidueNext" class="mini" type="button">下一处</button>
+                </span>
                 <span id="readSearchMeta" class="muted"></span>
               </div>
               <div id="searchResultsWrap" class="search-results-wrap" hidden>
@@ -528,7 +483,7 @@
               <button id="btnFeedbackToggle" class="preview-fab feedback-fab" type="button"
                       title="展开修改意见" aria-label="展开修改意见" aria-expanded="false">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M14.8 6.8 9.2 12l5.6 5.2"/>
+                  <path d="M9.2 6.8 14.8 12l-5.6 5.2"/>
                 </svg>
               </button>
             </div>
@@ -546,6 +501,16 @@
                 <option value="term">包含该词的所有段落</option>
                 <option value="book">全书</option>
               </select>
+              <label class="check"><input id="feedbackSyncGlossary" type="checkbox"/>
+                同时更新术语表／人名表（全书统一译法）</label>
+              <div id="feedbackGlossaryFields" class="row wrap" hidden>
+                <select id="feedbackGlossaryKind" style="max-width:90px">
+                  <option value="term">术语</option>
+                  <option value="name">人名</option>
+                </select>
+                <input id="feedbackGlossarySource" type="text" placeholder="原文词／人名，例如 proletariat"/>
+                <input id="feedbackGlossaryTarget" type="text" placeholder="统一目标语译名，例如 无产阶级"/>
+              </div>
               <button id="btnFeedback" class="btn primary wide">生成修订建议</button>
               <div id="revisionOut" class="out"></div>
               <div class="row"><button id="btnAccept" class="btn" hidden>接受修订</button><button id="btnRollback" class="btn">回滚上一次修改</button></div>
@@ -562,14 +527,23 @@
               <button id="btnAiReviewExpand" class="mini ai-review-expand" type="button">放大</button>
               <button id="btnAiReviewCancel" class="mini" type="button" hidden>停止审阅</button>
             </div>
-            <button id="btnAiAdoptAll" class="btn ai-adopt-all" type="button" hidden>一键接受全部建议</button>
+            <button id="btnAiAdoptAll" class="btn ai-adopt-all" type="button" hidden>一键接受高置信建议</button>
             <div id="aiReviewFilters" class="ai-review-filters" hidden>
               <button type="button" data-review-filter="manual">需人工 0</button>
               <button type="button" data-review-filter="auto">可自动 0</button>
+              <button type="button" data-review-filter="groups">按词条分组 0</button>
               <button type="button" data-review-filter="all">全部 0</button>
             </div>
             <div id="aiReviewFilterEmpty" class="cap" hidden></div>
             <div id="aiReviewIssues" class="ai-review-issues"></div>
+            <div id="aiQueueBar" class="ai-queue-bar" hidden>
+              <span id="aiQueueCount" class="ai-queue-count">待应用 0 条</span>
+              <span id="aiQueueHint" class="cap ai-queue-hint">点击「采纳建议」即入队，满 8 条自动应用最早的 5 条（保留最新 3 条可撤销）</span>
+              <span id="aiQueueSpinner" class="et-spinner" hidden></span>
+              <span id="aiQueueMsg" class="cap ai-queue-msg"></span>
+              <button id="btnAiQueueFlush" class="mini" type="button">立即应用全部 (0)</button>
+              <button id="btnAiQueueClear" class="mini" type="button">清空</button>
+            </div>
           </div>
           <div id="aiEditOverlay" class="ai-edit-overlay" hidden>
             <div class="ai-edit-card">
@@ -611,7 +585,6 @@
         </section>
 
         <section id="tab-terms" class="tabpane" hidden>
-  <button id="mobileTermsBack" class="mobile-floating-back below-slider" type="button">← 继续校订文本</button>
   <div class="terms-subnav" id="termsSubnav">
     <span class="terms-slider" id="termsSlider"></span>
     <button class="terms-tab active" data-terms-page="terms">专业术语</button>
@@ -691,7 +664,6 @@
         
 
         <section id="tab-images" class="tabpane" hidden>
-  <button id="mobileImagesBack" class="mobile-floating-back" type="button">← 继续校订文本</button>
           <div class="panel">
             <h2>选择图片翻译 <span id="imageMeta" class="muted"></span></h2>
             <div class="row wrap">
@@ -711,23 +683,14 @@
         </section>
 
         <section id="tab-export" class="tabpane" hidden>
-  <div id="mobileExportBar" class="mobile-bottom-bar">
-    <button id="mobileExportBack" class="mobile-big-btn ghost" type="button">← 返回校订文本</button>
-    <button id="mobileEndTranslate" class="mobile-big-btn primary" type="button">结束翻译</button>
-  </div>
           <div class="panel">
             <h2>导出</h2>
             <div class="row wrap">
               <label class="lbl" id="exportFormatLabel" for="exportFormat">导出文件类型</label>
               <select id="exportFormat" style="max-width:240px"></select>
-              <label class="lbl mobile-export-name-label" for="exportName">编辑文件名</label>
               <input id="exportName" type="text" placeholder="输出文件名（可留空，不含扩展名）"/>
               <label class="lbl" for="translatorInfo">译者信息（可选）</label>
               <input id="translatorInfo" type="text" placeholder="例如：张三 · 译者 / 联系方式"/>
-              <div id="mobileExportRunBar" class="mobile-export-runbar">
-                <button id="mobileExportRun" class="mobile-big-btn primary" type="button">导出</button>
-                <button id="mobileShare" class="mobile-big-btn ghost" type="button">分享</button>
-              </div>
               <button id="btnExport" class="btn primary">导出</button>
               <a id="downloadLink" class="btn" hidden href="#">下载文件</a>
               <button id="btnBilingualMd" class="btn">下载双语对照 .md</button>
@@ -777,6 +740,44 @@
           <div class="learn-option">
             <label class="lbl">借用术语的项目（可选）</label>
             <select id="parBook" style="max-width:280px"><option value="">不借用</option></select>
+          </div>
+        </div>
+        <div class="row wrap learn-options">
+          <div class="learn-option">
+            <label class="lbl">参考源语言</label>
+            <select id="refSourceLang" style="max-width:200px">
+              <option value="auto" selected>自动检测</option>
+              <option value="zh-Hans">简体中文</option>
+              <option value="zh-Hant">繁體中文</option>
+              <option value="zh-TW">繁體中文（台灣）</option>
+              <option value="zh-HK">繁體中文（香港）</option>
+              <option value="en">英语 English</option>
+              <option value="ja">日语 日本語</option>
+              <option value="ko">韩语 한국어</option>
+              <option value="fr">法语 Français</option>
+              <option value="de">德语 Deutsch</option>
+              <option value="es">西班牙语 Español</option>
+              <option value="it">意大利语 Italiano</option>
+              <option value="ru">俄语 Русский</option>
+            </select>
+          </div>
+          <div class="learn-option">
+            <label class="lbl">参考目标语言</label>
+            <select id="refTargetLang" style="max-width:200px">
+              <option value="auto" selected>自动检测</option>
+              <option value="zh-Hans">简体中文</option>
+              <option value="zh-Hant">繁體中文</option>
+              <option value="zh-TW">繁體中文（台灣）</option>
+              <option value="zh-HK">繁體中文（香港）</option>
+              <option value="en">英语 English</option>
+              <option value="ja">日语 日本語</option>
+              <option value="ko">韩语 한국어</option>
+              <option value="fr">法语 Français</option>
+              <option value="de">德语 Deutsch</option>
+              <option value="es">西班牙语 Español</option>
+              <option value="it">意大利语 Italiano</option>
+              <option value="ru">俄语 Русский</option>
+            </select>
           </div>
         </div>
         <div class="row wrap learn-options">
@@ -839,6 +840,21 @@
         <div id="parSummary" class="out"></div>
         <div id="parDiffs" class="diffs"></div>
         <div id="parSamples" class="samples"></div>
+        <h3>体裁定位与技法（learned-template/v3）</h3>
+        <div id="parQualityWarn" class="quality-warn" hidden></div>
+        <div class="row2">
+          <div><label class="lbl">体裁定位</label><input id="parGenre" type="text" maxlength="40" placeholder="例如：19世纪现实主义长篇小说"/></div>
+          <div><label class="lbl">体裁范围说明</label><input id="parScope" type="text" maxlength="200" placeholder="例如：叙事体、第三人称全知视角"/></div>
+        </div>
+        <div class="crafthead"><b>体裁专属技法</b><span class="cap">换一种类型就不适用</span>
+          <button id="btnParGenreCraftAdd" class="mini" type="button">+ 新增技法</button></div>
+        <div id="parGenreCraft" class="craftlist"></div>
+        <div class="crafthead"><b>跨类型通用技法</b><span class="cap">任何体裁都适用的反翻译腔手法</span>
+          <button id="btnParUniversalCraftAdd" class="mini" type="button">+ 新增技法</button></div>
+        <div id="parUniversalCraft" class="craftlist"></div>
+        <div class="crafthead"><b>黄金双语对照范例</b><span class="cap">原文 / ❌常见直译腔 / ✅本书译法 / 要点</span>
+          <button id="btnParExemplarAdd" class="mini" type="button">+ 新增对照范例</button></div>
+        <div id="parExemplars" class="exemplarlist"></div>
         <h3>AI 学到的方法要点（可删改）</h3>
         <div id="parMethodList" class="methodlist"></div>
         <label class="lbl">方法要点（每行一条，可直接编辑）</label>
@@ -873,6 +889,26 @@
 
                       <section class="panel">
         <h2>模板编辑器 <span id="tplEditMeta" class="muted"></span></h2>
+        <div class="tpl-filter-bar">
+          <label class="lbl">按目标语筛选</label>
+          <select id="tplTargetFilter" style="max-width:220px">
+            <option value="" selected>全部目标语</option>
+            <option value="__universal__">通用（不限目标语）</option>
+            <option value="zh-Hans">简体中文</option>
+            <option value="zh-Hant">繁體中文</option>
+            <option value="zh-TW">繁體中文（台灣）</option>
+            <option value="zh-HK">繁體中文（香港）</option>
+            <option value="en">英语 English</option>
+            <option value="ja">日语 日本語</option>
+            <option value="ko">韩语 한국어</option>
+            <option value="fr">法语 Français</option>
+            <option value="de">德语 Deutsch</option>
+            <option value="es">西班牙语 Español</option>
+            <option value="it">意大利语 Italiano</option>
+            <option value="ru">俄语 Русский</option>
+          </select>
+          <span class="cap">只影响下方模板列表的显示，不改变模板内容。</span>
+        </div>
         <div class="row wrap">
           <label class="lbl">当前模板</label>
           <select id="studioTemplateSelect" style="max-width:340px"></select>
@@ -928,7 +964,7 @@
               <div><label class="lbl">修辞处理</label><select id="tplRhetoric">
                 <option value="">继承／不设置</option><option value="aware">识别修辞（默认）</option><option value="conservative">识别但保守处理</option><option value="off">不做修辞改写</option></select></div>
               <div><label class="lbl">句法处理</label><select id="tplSyntax">
-                <option value="">继承／不设置</option><option value="chinese">中文句法重组（默认）</option><option value="source">保留源语序</option></select></div>
+                <option value="">继承／不设置</option><option value="target_idiomatic">目标语地道语序（默认）</option><option value="source_faithful">贴近原文结构</option></select></div>
             </div>
             <div class="row2">
               <div><label class="lbl">难译词原词括注</label><select id="tplAnnot">
@@ -951,7 +987,24 @@
                 <tbody id="tplGlossaryBody"></tbody>
               </table>
             </div>
+            <div class="crafthead"><b>体裁定位与技法（learned-template/v3）</b>
+              <span class="cap">来自模板学习结果，可在此直接编辑</span></div>
+            <div id="tplQualityWarn" class="quality-warn" hidden></div>
+            <div class="row2">
+              <div><label class="lbl">体裁定位</label><input id="tplGenre" type="text" maxlength="40" placeholder="例如：19世纪现实主义长篇小说"/></div>
+              <div><label class="lbl">体裁范围说明</label><input id="tplScope" type="text" maxlength="200" placeholder="例如：叙事体、第三人称全知视角"/></div>
+            </div>
+            <div class="crafthead"><b>体裁专属技法</b><span class="cap">换一种类型就不适用</span>
+              <button id="btnTplGenreCraftAdd" class="mini" type="button">+ 新增技法</button></div>
+            <div id="tplGenreCraft" class="craftlist"></div>
+            <div class="crafthead"><b>跨类型通用技法</b><span class="cap">任何体裁都适用</span>
+              <button id="btnTplUniversalCraftAdd" class="mini" type="button">+ 新增技法</button></div>
+            <div id="tplUniversalCraft" class="craftlist"></div>
+            <div class="crafthead"><b>黄金双语对照范例</b><span class="cap">原文 / ❌常见直译腔 / ✅本书译法 / 要点</span>
+              <button id="btnTplExemplarAdd" class="mini" type="button">+ 新增对照范例</button></div>
+            <div id="tplExemplars" class="exemplarlist"></div>
             <label class="check"><input id="tplEnabled" type="checkbox" checked/> 启用该模板</label>
+            <label class="check"><input id="tplAllowCrossRecall" type="checkbox"/> 允许其他书按需借用本模板局部技法</label>
             <label class="lbl">模板自带的参考中译本</label>
             <div id="tplRefPicker" class="refchecks"></div>
             <div id="tplEditOut" class="out"></div>
@@ -1001,7 +1054,7 @@
         </div>
         <div class="row wrap">
           <label class="lbl">保存到</label>
-          <input id="webExportPath" type="text" placeholder="C:\Users\你\Documents\书名.epub" style="min-width:420px"/>
+          <input id="webExportPath" type="text" placeholder="D:\output\book.epub" style="min-width:420px"/>
           <button id="btnWebExportSave" class="btn">保存到该位置</button>
           <button id="btnWebExportPicker" class="btn primary">选择位置保存…</button>
         </div>
@@ -1022,62 +1075,139 @@
   <div class="body" id="viewPdfOcr" hidden>
     <aside class="side">
       <section class="panel">
-        <h2>扫描 PDF → EPUB（省流视觉版）</h2>
-        <label class="lbl">选择手机中的 PDF 文件</label>
-        <input id="ocrPdfFile" type="file" accept=".pdf"/>
-        <label class="lbl">或本机绝对路径（可选）</label>
-        <input id="ocrPdfPath" type="text" placeholder="/storage/emulated/0/Download/book.pdf"/>
-        <label class="lbl">输出书名（可选，留空取原文件名）</label>
-        <input id="ocrTitle" type="text" placeholder="例如：逻辑学（上）"/>
-        <div class="row2">
-          <div>
-            <label class="lbl">页码范围（留空为全书）</label>
-            <input id="ocrPageRange" type="text" placeholder="例如 1-20,25"/>
+        <h2>模型 <button id="btnOcrRefresh" class="mini">刷新自检</button></h2>
+        <div id="ocrEngineStatus" class="conn-detail">正在检查本地 OCR 引擎状态…</div>
+        <div id="ocrRuntimeBox" class="ocr-runtime">
+          <div class="row wrap" style="margin-top:10px">
+            <button id="btnOcrAutoScan" class="btn" type="button">自动扫描本机环境</button>
           </div>
-          <div>
-            <label class="lbl">长边压缩像素</label>
-            <select id="ocrMaxSide">
-              <option value="1024">1024 px（更省流量）</option>
-              <option value="1280" selected>1280 px（均衡推荐）</option>
-              <option value="1600">1600 px（小字清晰）</option>
-            </select>
+          <label class="lbl">Paddle Python 解释器</label>
+          <div class="row">
+            <input id="ocrPaddlePython" type="text" placeholder="例如 C:\Python311\python.exe"/>
+            <button class="mini" type="button" data-ocr-browse="file" data-ocr-target="ocrPaddlePython">浏览</button>
           </div>
+          <label class="lbl">MinerU CLI 路径</label>
+          <div class="row">
+            <input id="ocrMineruCli" type="text" placeholder="例如 C:\mineru\mineru.exe"/>
+            <button class="mini" type="button" data-ocr-browse="file" data-ocr-target="ocrMineruCli">浏览</button>
+          </div>
+          <label class="lbl">MinerU Home 目录</label>
+          <div class="row">
+            <input id="ocrMineruHome" type="text" placeholder="例如 C:\Users\me\.mineru"/>
+            <button class="mini" type="button" data-ocr-browse="dir" data-ocr-target="ocrMineruHome">浏览</button>
+          </div>
+          <div class="row wrap" style="margin-top:8px">
+            <button id="btnOcrRuntimeSave" class="btn" type="button">保存运行时配置</button>
+          </div>
+          <label class="lbl">一键安装组件</label>
+          <label class="check"><input id="ocrInstallBase" type="checkbox" checked/> 基础依赖（Python / 运行库）</label>
+          <label class="check"><input id="ocrInstallPaddle" type="checkbox" checked/> PaddleOCR 识别引擎</label>
+          <label class="check"><input id="ocrInstallMineru" type="checkbox"/> MinerU 版面解析</label>
+          <label class="lbl">计算设备</label>
+          <select id="ocrInstallDevice">
+            <option value="auto" selected>自动选择</option>
+            <option value="gpu">GPU (CUDA)</option>
+            <option value="cpu">CPU</option>
+          </select>
+          <div class="row wrap" style="margin-top:8px">
+            <button id="btnOcrInstall" class="btn primary" type="button">开始安装 / 修复</button>
+          </div>
+          <progress id="ocrInstallProgress" value="0" max="100" style="width:100%;margin-top:10px"></progress>
+          <pre id="ocrInstallLog" class="hint" style="max-height:180px;overflow:auto;background:var(--surface-muted);padding:10px;border-radius:8px;margin-top:8px;white-space:pre-wrap"></pre>
         </div>
-        <label class="check"><input id="ocrPreferTextLayer" type="checkbox" checked/> 原生文字层直出（0 Token）</label>
-        <label class="check"><input id="ocrTwoUp" type="checkbox" checked/> 两页竖拼一次识别（Token 减半）</label>
-        <label class="check"><input id="ocrAutoImport" type="checkbox" checked/> 识别完成后自动导入工作台</label>
-        <div class="row wrap" style="margin-top:8px">
-          <button id="btnOcrEstimate" class="btn" type="button">预估 Token 与页数</button>
-          <button id="btnOcrStart" class="btn primary" type="button">开始识别 PDF</button>
-          <button id="btnOcrResume" class="btn primary" type="button" hidden>继续识别</button>
-          <button id="btnOcrCancel" class="btn danger" type="button" hidden>取消</button>
-        </div>
-        <div id="ocrEstimateOut" class="out" style="margin-top:6px"></div>
-        <div id="ocrOut" class="out"></div>
       </section>
     </aside>
     <main class="main">
       <section class="panel">
-        <div class="row wrap" style="justify-content:space-between;align-items:center">
-          <h2 style="margin:0">手机端视觉识别状态</h2>
-          <button id="btnOcrRefresh" class="btn" type="button">刷新状态</button>
+        <h2>扫描 PDF → EPUB</h2>
+        <div id="ocrDropzone" class="ocr-dropzone">
+          <div id="ocrDropLabel">拖拽 PDF 到此处，或点击选择文件</div>
         </div>
-        <div id="ocrEngineStatus" class="out" style="margin-top:8px">正在检查识别引擎与当前模型…</div>
-        <div id="ocrProgressPanel" hidden style="margin-top:12px">
-          <div class="row wrap" style="justify-content:space-between;align-items:center">
-            <strong id="ocrStageLabel">准备中</strong>
-            <span id="ocrProgressText" class="hint">0%</span>
+        <label class="lbl">本机 PDF 绝对路径</label>
+        <input id="ocrPdfPath" type="text" placeholder="C:\books\scanned.pdf"/>
+        <div class="or">或</div>
+        <input id="ocrPdfFile" type="file" accept=".pdf"/>
+        <label class="lbl">输出书名（可选，留空取原文件名）</label>
+        <input id="ocrTitle" type="text" placeholder="例如：逻辑学（上）"/>
+        <label class="lbl">识别引擎模式</label>
+        <select id="ocrMode">
+          <option value="local_gpu">本地高性能 (内置 pdf2epub · 0 Token)</option>
+          <option value="vision">视觉大模型省流版 (无 GPU / 轻量)</option>
+        </select>
+        <div id="ocrLocalOpts">
+          <label class="lbl">OCR 识别模型</label>
+          <select id="ocrModel">
+            <option value="PP-OCRv6_medium" selected>PP-OCRv6_medium（均衡高精度，默认）</option>
+            <option value="PP-OCRv6_small">PP-OCRv6_small（轻量快速）</option>
+            <option value="PP-OCRv6_tiny">PP-OCRv6_tiny（极速预览）</option>
+          </select>
+          <div class="row2">
+            <div>
+              <label class="lbl">渲染 DPI</label>
+              <select id="ocrDpi">
+                <option value="250" selected>250 DPI（快速均衡，推荐）</option>
+                <option value="300">300 DPI（高清）</option>
+                <option value="400">400 DPI（古籍小字）</option>
+                <option value="600">600 DPI（超清）</option>
+              </select>
+            </div>
+            <div>
+              <label class="lbl">图像预处理</label>
+              <select id="ocrProfile">
+                <option value="old_book" selected>古旧扫描书</option>
+                <option value="light">轻度去噪</option>
+                <option value="aggressive">强力去阴影</option>
+              </select>
+            </div>
           </div>
-          <div class="pbar-wrap" style="margin:8px 0"><div id="ocrProgressBar" class="pbar" style="width:0%"></div></div>
-          <pre id="ocrLogs" class="logbox" style="max-height:180px;overflow:auto;font-size:12px;background:rgba(0,0,0,.04);padding:8px;border-radius:8px"></pre>
+          <label class="check"><input id="ocrSpread" type="checkbox" checked/> 自动检测双页扫描并中缝切分</label>
+          <label class="check"><input id="ocrUseMineru" type="checkbox"/> 启用 MinerU 复杂版面解析（多栏/表格/公式；普通书籍关闭更快）</label>
+          <label class="check"><input id="ocrPreserveLayout" type="checkbox"/> 保留原书翻页分隔与印刷页码</label>
+          <label class="check"><input id="ocrAiCorrect" type="checkbox"/> 启用 AI 段落校对（沿用当前模型）</label>
+          <label class="check"><input id="ocrAiNotes" type="checkbox"/> 启用 AI 注释候选对齐（沿用当前模型）</label>
         </div>
+        <div id="ocrVisionOpts" hidden>
+          <div class="row2">
+            <div>
+              <label class="lbl">页码范围（留空为全书）</label>
+              <input id="ocrPageRange" type="text" placeholder="例如 1-20,25"/>
+            </div>
+            <div>
+              <label class="lbl">长边压缩像素</label>
+              <select id="ocrMaxSide">
+                <option value="1024">1024 px（更省 Token）</option>
+                <option value="1280" selected>1280 px（均衡推荐）</option>
+                <option value="1600">1600 px（小字清晰）</option>
+              </select>
+            </div>
+          </div>
+          <label class="check"><input id="ocrPreferTextLayer" type="checkbox" checked/> 原生文字层直出（0 Token 跳过识别）</label>
+          <label class="check"><input id="ocrTwoUp" type="checkbox" checked/> 两页竖拼一次识别（Token 减半）</label>
+          <div class="row wrap" style="margin-top:6px">
+            <button id="btnOcrEstimate" class="btn" type="button">预估 Token 与页数</button>
+          </div>
+          <div id="ocrEstimateOut" class="out" style="margin-top:6px"></div>
+        </div>
+        <label class="check"><input id="ocrAutoImport" type="checkbox" checked/> 识别完成后自动导入工作台</label>
+        <div class="row wrap" style="margin-top:12px">
+          <button id="btnOcrStart" class="btn primary">开始识别 PDF</button>
+          <button id="btnOcrResume" class="btn primary" type="button" hidden>继续识别</button>
+          <button id="btnOcrCancel" class="btn danger" hidden>取消识别</button>
+        </div>
+        <div id="ocrOut" class="out"></div>
       </section>
-      <section class="panel" style="margin-top:12px">
-        <div class="row wrap" style="justify-content:space-between;align-items:center">
-          <h2 style="margin:0">历史识别任务</h2>
-          <button id="btnOcrJobsRefresh" class="btn" type="button">刷新列表</button>
+      <section class="panel" id="ocrProgressPanel" hidden>
+        <h2>当前识别进度 <span id="ocrStageLabel" class="tag">待命</span></h2>
+        <div class="pbar"><div id="ocrProgressBar" class="pbar-in" style="width:0%"></div></div>
+        <div class="ocr-progress-meta">
+          <div id="ocrProgressText" class="hint"></div>
+          <span id="ocrEtaText" class="hint"></span>
         </div>
-        <div id="ocrJobsList" style="margin-top:10px"></div>
+        <pre id="ocrLogs" class="hint" style="max-height:200px;overflow:auto;background:var(--surface-muted);padding:10px;border-radius:8px;margin-top:10px;white-space:pre-wrap"></pre>
+      </section>
+      <section class="panel">
+        <h2>识别记录与 EPUB 产物 <button id="btnOcrJobsRefresh" class="mini">刷新</button></h2>
+        <div id="ocrJobsList" class="projects"></div>
       </section>
     </main>
   </div>
@@ -1213,29 +1343,6 @@
       </div>
     </div>
   </div>
-  <div id="appIncomingModal" class="modal-backdrop incoming-backdrop" hidden>
-    <div class="modal-card incoming-card" role="dialog" aria-modal="true" aria-labelledby="incomingModalTitle">
-      <div class="incoming-head">
-        <span id="incomingModalBadge" class="incoming-badge">FILE</span>
-        <div class="incoming-titles">
-          <h3 id="incomingModalTitle">已接收文件</h3>
-          <div id="incomingModalName" class="incoming-filename"></div>
-        </div>
-      </div>
-      <p id="incomingModalDesc" class="incoming-desc">请选择处理方式：</p>
-      <div class="incoming-actions">
-        <button id="incomingBtnPdfOcr" class="btn primary incoming-btn" type="button" hidden>
-          <span class="incoming-btn-title">导入 PDF 识别</span>
-          <small class="incoming-btn-sub">省流视觉识图，生成 EPUB 后导入工作台</small>
-        </button>
-        <button id="incomingBtnProject" class="btn primary incoming-btn" type="button">
-          <span class="incoming-btn-title">直接进入本地项目</span>
-          <small class="incoming-btn-sub">直接解析书稿并打开翻译工作台</small>
-        </button>
-        <button id="incomingBtnCancel" class="btn incoming-btn" type="button">取消</button>
-      </div>
-    </div>
-  </div>
   <div id="ocrJobModal" class="modal-backdrop incoming-backdrop" hidden>
     <div class="modal-card incoming-card" role="dialog" aria-modal="true" aria-labelledby="ocrJobModalTitle">
       <div class="incoming-head">
@@ -1264,12 +1371,12 @@
           <small class="incoming-btn-sub">进入本地项目开始翻译与审阅</small>
         </button>
         <button id="ocrJobBtnOpenWith" class="btn incoming-btn" type="button">
-          <span class="incoming-btn-title">选择打开方式</span>
-          <small class="incoming-btn-sub">调用系统阅读器或其他应用打开此 EPUB</small>
+          <span class="incoming-btn-title">用默认应用打开文件</span>
+          <small class="incoming-btn-sub">使用本机关联的 EPUB 阅读器打开</small>
         </button>
-        <button id="ocrJobBtnShare" class="btn incoming-btn" type="button">
-          <span class="incoming-btn-title">分享或保存到本机</span>
-          <small class="incoming-btn-sub">发送给其他应用或下载 EPUB 文件</small>
+        <button id="ocrJobBtnFolder" class="btn incoming-btn" type="button">
+          <span class="incoming-btn-title">打开所在文件夹 / 下载</span>
+          <small class="incoming-btn-sub">在文件管理器中定位或另存 EPUB</small>
         </button>
         <button id="ocrJobBtnCancel" class="btn incoming-btn" type="button">取消</button>
       </div>
@@ -1288,8 +1395,16 @@
     <button id="btnAiUnitClose" class="ai-unit-close" type="button" aria-label="关闭">×</button>
     <h3>原文段落</h3>
     <div id="aiUnitMeta" class="cap"></div>
-    <div class="ai-unit-section"><div class="ai-unit-label">原文</div><div id="aiUnitSource" class="ai-unit-text"></div></div>
-    <div class="ai-unit-section"><div class="ai-unit-label">译文</div><div id="aiUnitTranslation" class="ai-unit-text"></div></div>
+    <div class="ai-unit-section">
+      <div class="ai-unit-head-row"><div class="ai-unit-label">原文</div>
+        <button id="btnCopyAiUnitSource" class="mini ai-unit-copy" type="button">复制</button></div>
+      <textarea id="aiUnitSource" class="ai-unit-text ai-unit-box" rows="4" readonly></textarea>
+    </div>
+    <div class="ai-unit-section">
+      <div class="ai-unit-head-row"><div class="ai-unit-label">译文</div>
+        <button id="btnCopyAiUnitTranslation" class="mini ai-unit-copy" type="button">复制</button></div>
+      <textarea id="aiUnitTranslation" class="ai-unit-text ai-unit-box" rows="4" readonly></textarea>
+    </div>
   </div>
 </div>
 <div id="dictPopup" class="dict-popup" hidden>
@@ -1303,5 +1418,6 @@
 </div>
 <script src="/static/tips.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/pdf_ocr_ui.js"></script>
 </body>
 </html>

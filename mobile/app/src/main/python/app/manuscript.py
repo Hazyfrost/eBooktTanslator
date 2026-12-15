@@ -124,6 +124,10 @@ class Manuscript:
     source_language: str = "en"
     # PDF parsing stores page/box/font hints; harmless for every other format.
     layout: dict[str, Any] = field(default_factory=dict)
+    # Lazy O(1) unit lookup index. Excluded from to_dict()/asdict() and from
+    # equality/repr so serialized output stays byte-for-byte identical.
+    _unit_index: dict[str, Unit] | None = field(
+        default=None, init=False, repr=False, compare=False)
 
     def all_units(self) -> list[Unit]:
         return [u for d in self.documents for u in d.units]
@@ -132,18 +136,36 @@ class Manuscript:
         """Reading preview only: blank / whitespace-only units are not displayed."""
         return [u for u in self.all_units() if not u.is_blank()]
 
+    def _total_unit_count(self) -> int:
+        return sum(len(d.units) for d in self.documents)
+
+    def invalidate_index(self) -> None:
+        """Drop the cached lookup index; it is rebuilt on next ``unit()`` call."""
+        self._unit_index = None
+
     def unit(self, unit_id: str) -> Unit | None:
-        for d in self.documents:
-            for u in d.units:
-                if u.unit_id == unit_id:
-                    return u
-        return None
+        index = self._unit_index
+        if index is None or len(index) != self._total_unit_count():
+            index = {}
+            for d in self.documents:
+                for u in d.units:
+                    index[u.unit_id] = u
+            self._unit_index = index
+        found = index.get(unit_id)
+        if found is None and len(index) != self._total_unit_count():
+            # Units were added/removed since the index was built; rebuild once.
+            self.invalidate_index()
+            return self.unit(unit_id)
+        return found
 
     def document(self, doc_id: str) -> Document | None:
         return next((d for d in self.documents if d.doc_id == doc_id), None)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        # asdict() would include the private index; strip it defensively.
+        data.pop("_unit_index", None)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Manuscript":
@@ -175,7 +197,7 @@ class Manuscript:
         )
 
 
-def save_json(path: Path, data: Any) -> None:
+def save_json(path: Path, data: Any, compact: bool = False) -> None:
     """Atomic-ish JSON write that survives Windows file locks.
 
     The UI polls task.json while a background thread rewrites it. On Windows,
@@ -185,7 +207,10 @@ def save_json(path: Path, data: Any) -> None:
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    if compact:
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    else:
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(payload, encoding="utf-8")
     try:

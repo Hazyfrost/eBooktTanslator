@@ -5,6 +5,11 @@ let AI_BUTTON_PENDING = "";
 let AI_EDIT_INDEX = -1;
 let AI_BATCH_RUNNING = false;
 let AI_REVIEW_FILTER = "manual";
+const AI_QUEUE_AUTO_THRESHOLD = 8;
+const AI_QUEUE_KEEP_LATEST = 3;
+let AI_PENDING_QUEUE = [];
+let AI_FLUSH_RUNNING = false;
+const AI_FLUSHING_IDS = new Set();
 const S = {
   bookId: "", offset: 0, limit: 40, unitId: "", revisionId: "",
   source: { offset: 0, limit: 60, docId: "" }, sourceData: null,
@@ -44,7 +49,127 @@ const S = {
   searchHighlight: null,
   lastTask: null, lastTrial: null,
 };
-const LANG_LABEL = { en: "英语", fr: "法语", de: "德语", ru: "俄语", ja: "日语", it: "意大利语", es: "西班牙语" };
+const LANG_LABEL = {
+  "zh-Hans": "简体中文", "zh-Hant": "繁体中文（通用）", "zh-TW": "繁体中文（台湾）",
+  "zh-HK": "繁体中文（香港）", en: "英语", ja: "日语", ko: "韩语", fr: "法语",
+  de: "德语", es: "西班牙语", it: "意大利语", ru: "俄语", auto: "自动检测"
+};
+const CHINESE_VARIANTS = ["zh-Hans", "zh-Hant", "zh-TW", "zh-HK"];
+const SCRIPT_CONVERT_MODES = ["auto", "llm", "opencc"];
+
+function isChineseVariant(code) {
+  return CHINESE_VARIANTS.indexOf(String(code || "").trim()) >= 0;
+}
+
+function isChineseScriptPair(src, tgt) {
+  return isChineseVariant(src) && isChineseVariant(tgt) && String(src) !== String(tgt);
+}
+
+function langLabel(code) {
+  const key = String(code || "").trim();
+  if (!key) return "—";
+  return LANG_LABEL[key] || key;
+}
+
+function resolveSelectedLang(selId, customId) {
+  const sel = $(selId);
+  const raw = sel ? String(sel.value || "").trim() : "";
+  if (raw === "custom") {
+    const box = $(customId);
+    const typed = box ? String(box.value || "").trim() : "";
+    return typed || "custom";
+  }
+  return raw;
+}
+
+function fillLangSelect(selId, customId, value) {
+  const sel = $(selId);
+  const box = $(customId);
+  const want = String(value == null ? "" : value).trim();
+  let matched = false;
+  if (sel) {
+    const opts = Array.prototype.slice.call(sel.options || []);
+    matched = opts.some((o) => String(o.value) === want);
+    if (matched) {
+      sel.value = want;
+    } else {
+      const hasCustom = opts.some((o) => String(o.value) === "custom");
+      if (hasCustom) sel.value = "custom";
+    }
+  }
+  if (box) {
+    if (matched) {
+      box.value = "";
+      box.hidden = true;
+    } else {
+      box.value = want;
+      box.hidden = false;
+    }
+  }
+  return matched;
+}
+
+function bindLanguagePairEvents() {
+  const srcSel = $("sourceLanguage");
+  const tgtSel = $("targetLanguage");
+  if (srcSel) srcSel.addEventListener("change", () => updateLanguagePairUI(true));
+  if (tgtSel) tgtSel.addEventListener("change", () => updateLanguagePairUI(true));
+  const modeSel = $("scriptConvertMode");
+  if (modeSel) modeSel.addEventListener("change", () => updateLanguagePairUI(false));
+  const preserveBox = $("preserveSourceTerms");
+  if (preserveBox) preserveBox.addEventListener("change", () => updateLanguagePairUI(false));
+  const swapBtn = $("btnSwapLanguages");
+  if (swapBtn) {
+    swapBtn.addEventListener("click", () => {
+      const src = resolveSelectedLang("sourceLanguage", "sourceLanguageCustom");
+      const tgt = resolveSelectedLang("targetLanguage", "targetLanguageCustom");
+      if (!src || src === "auto") return;
+      fillLangSelect("sourceLanguage", "sourceLanguageCustom", tgt || "zh-Hans");
+      fillLangSelect("targetLanguage", "targetLanguageCustom", src);
+      updateLanguagePairUI(true);
+    });
+  }
+}
+
+function updateLanguagePairUI(autoDefault) {
+  const src = resolveSelectedLang("sourceLanguage", "sourceLanguageCustom");
+  const tgt = resolveSelectedLang("targetLanguage", "targetLanguageCustom");
+  [["sourceLanguage", "sourceLanguageCustom"], ["targetLanguage", "targetLanguageCustom"]]
+    .forEach(([selId, customId]) => {
+      const sel = $(selId);
+      const box = $(customId);
+      if (sel && box) box.hidden = String(sel.value || "") !== "custom";
+    });
+  const bar = $("scriptConvertBar");
+  const legacy = $("chineseVariant");
+  const legacyRow = legacy ? (legacy.closest("label") || legacy) : null;
+  const legacyNote = $("chineseVariantNote");
+  const legacyBtn = $("btnChineseConvert");
+  const legacyWrap = legacyBtn ? (legacyBtn.closest(".row") || legacyBtn) : null;
+  const foreign = $("foreignPolicy");
+  const foreignRow = foreign ? (foreign.closest("label") || foreign) : null;
+  const pair = isChineseScriptPair(src, tgt);
+  if (bar) bar.hidden = !pair;
+  if (legacyRow) legacyRow.hidden = pair || !isChineseVariant(tgt);
+  if (legacyNote) legacyNote.hidden = pair || !isChineseVariant(tgt);
+  if (legacyWrap) legacyWrap.hidden = pair || !isChineseVariant(tgt);
+  if (foreignRow) foreignRow.hidden = pair;
+  if (pair) {
+    const preserve = $("preserveSourceTerms");
+    if (preserve && autoDefault) preserve.checked = (tgt === "zh-Hans");
+    const mode = $("scriptConvertMode");
+    if (mode && SCRIPT_CONVERT_MODES.indexOf(String(mode.value || "")) < 0) mode.value = "auto";
+    const hint = $("scriptConvertHint");
+    if (hint) {
+      const keep = preserve ? !!preserve.checked : (tgt === "zh-Hans");
+      hint.textContent = langLabel(src) + " → " + langLabel(tgt) + "：" +
+        (keep
+          ? "保持源文本用词，走本地 OpenCC 0-Token 纯字形转换，不改地域用词。"
+          : "不保持源文本用词，走 AI 语境本地化（字形＋地域用词），避免机械替换造成误改。");
+    }
+  }
+  return { src, tgt, pair };
+}
 const TERM_STATUS = { auto: "自动建议", confirmed: "人工决定", pending: "待人工决定" };
 const $ = (id) => document.getElementById(id);
 
@@ -55,11 +180,11 @@ function isMobileLayout() {
 function applyMobileCapabilities() {
   if (!isMobileLayout()) return;
   const file = $("importFile");
-  if (file) file.accept = ".epub,.pdf,.docx,.html,.htm,.xhtml,.txt,.text,.md,.markdown,.mdown";
+  if (file) file.accept = ".epub,.docx,.html,.htm,.xhtml,.txt,.text,.md,.markdown,.mdown,.pdf";
   const hint = $("formatScopeHint");
-  if (hint) hint.textContent = "离线手机端支持 EPUB、PDF（含省流视觉识图）、DOCX、HTML、TXT、Markdown；MOBI／AZW3 与 Calibre 转换仅桌面端提供。";
+  if (hint) hint.textContent = "手机端支持 EPUB、DOCX、HTML、TXT、Markdown 和文字型 PDF 的导入与翻译；MOBI／AZW3 与 Calibre 转换仅桌面端提供。";
   const empty = $("empty");
-  if (empty) empty.textContent = "先在「连接与模型」里填写 API 密钥和模型，再导入书稿、填写要求并开始翻译。翻译完成后需要进行通篇审阅和修订提高准确率。所有项目数据保存在本机。";
+  if (empty) empty.textContent = "先在「连接与模型」里连接电脑端并设置模型，然后在电脑端选择本地项目、填写要求和模板后开始翻译。翻译完成后需要进行通篇审阅和修订提高准确率。手机端只负责连接和操作界面。";
 }
 const TERMINAL = ["done", "done_with_errors", "failed", "budget_stopped",
                  "cancelled", "quota_stopped", "rate_limited"];
@@ -223,7 +348,9 @@ function statusDetailHtml(s, l) {
     ["视觉模型", l.vision_model || "—"],
     ["密钥", l.has_key ? "已配置（" + (l.key_source || "本机") + "）" : "尚未配置"],
     ["源语言", (Array.isArray(s.source_languages)
-      ? s.source_languages.map((x) => x.label).join(" / ") : "英语 / 法语 / 德语 / 俄语 / 日语 / 意大利语 / 西班牙语") + " → 简体中文"],
+      ? s.source_languages.map((x) => x.label).join(" / ") : "英语 / 法语 / 德语 / 俄语 / 日语 / 意大利语 / 西班牙语") +
+      " → " + langLabel(s.target_language || "zh-Hans") +
+      (s.source_language ? "（本书源语言：" + langLabel(s.source_language) + "）" : "")],
     ["Calibre", s.calibre && s.calibre.installed
       ? "已找到（" + (s.calibre.directory || "") + "）" : "未安装，自动转换已禁用"],
     ["支持格式", fmtText || "—"],
@@ -238,15 +365,11 @@ function renderStatusDetail(html) {
     const el = $(id);
     if (el) el.innerHTML = html;
   });
-  const mobile = $("mobileHomeOverview");
-  if (mobile) mobile.innerHTML = html;
-  updateMobileHomeStatus();
 }
 
 function syncWorkConn() {
   const box = $("workConn");
   if (box) box.hidden = !!S.bookId || S.view !== "work";
-  mobileHomeOverview();
 }
 
 async function loadStatus() {
@@ -473,11 +596,18 @@ function moveGlobalSlider() {
 
 function showView(name) {
   S.view = name;
-  $("viewWork").hidden = name !== "work";
-  $("viewTemplates").hidden = name !== "templates";
-  $("viewWeb").hidden = name !== "web";
-  if ($("viewPdfOcr")) $("viewPdfOcr").hidden = name !== "pdfocr";
-  $("viewConnect").hidden = name !== "connect";
+  const views = {work: "viewWork", templates: "viewTemplates", web: "viewWeb", pdfocr: "viewPdfOcr", connect: "viewConnect"};
+  Object.entries(views).forEach(([k, id]) => {
+    const el = $(id);
+    if (!el) return;
+    const active = k === name;
+    el.hidden = !active;
+    if (active) {
+      el.classList.remove("view-enter");
+      void el.offsetWidth;
+      el.classList.add("view-enter");
+    }
+  });
   $("navWork").classList.toggle("active", name === "work");
   $("navTemplates").classList.toggle("active", name === "templates");
   $("navWeb").classList.toggle("active", name === "web");
@@ -811,88 +941,44 @@ async function loadProjects() {
   const list = await api("/api/projects");
   S.projects = list;
   $("projects").innerHTML = list.length ? list.map((p) =>
-    "<div class='proj-swipe' data-id='" + esc(p.book_id) + "'>" +
     "<div class='proj " + (p.book_id === S.bookId ? "active" : "") + "' data-id='" + esc(p.book_id) + "'>" +
     "<div class='projtitle'>" + esc(p.title) + "</div><div class='sub'>全书 " +
     fmtCharCount(p.characters) + " · 已译 " + fmtCharCount(p.characters_done) +
     " · " + p.note_links + " 注释链接 · " + esc(p.format_label || "EPUB") +
-    "</div></div><button class='projdel-swipe' data-del='" + esc(p.book_id) + "' type='button'>删除</button></div>").join("") : "<p class='hint'>暂无项目</p>";
+    "</div><button class='projdel mini' data-del='" + esc(p.book_id) + "' title='删除这个本地项目'>删除</button></div>").join("") : "<p class='hint'>暂无项目</p>";
   document.querySelectorAll(".proj").forEach((el) => el.addEventListener("click", async () => {
-    const wrap = el.closest(".proj-swipe");
-    if (Date.now() < (S.suppressProjectClick || 0)) return;
-    if (wrap && wrap.classList.contains("open")) { closeProjectSwipes(); return; }
-    await selectBook(el.dataset.id);
-    if (window.matchMedia("(max-width:700px)").matches) {
-      const workspace = $("workspace");
-      if (workspace && !workspace.hidden) {
-        setTimeout(() => workspace.scrollIntoView({ block: "start", behavior: "smooth" }), 80);
+    const id = el.dataset.id;
+    if (!id || S.openingBookId) return;
+    S.openingBookId = id;
+    el.classList.add("is-opening");
+    let badge = el.querySelector(".proj-opening-hint");
+    if (!badge) {
+      badge = document.createElement("div");
+      badge.className = "proj-opening-hint";
+      badge.innerHTML = "<span class='et-spin' aria-hidden='true'></span><span>正在打开…</span>";
+      el.appendChild(badge);
+    }
+    try {
+      await selectBook(id);
+      if (window.matchMedia("(max-width:700px)").matches) {
+        const workspace = $("workspace");
+        if (workspace && !workspace.hidden) {
+          setTimeout(() => workspace.scrollIntoView({ block: "start", behavior: "smooth" }), 80);
+        }
       }
+    } finally {
+      S.openingBookId = "";
+      el.classList.remove("is-opening");
+      if (badge) badge.remove();
     }
   }));
-  document.querySelectorAll(".projdel-swipe").forEach((el) => el.addEventListener("click", (event) => {
+  document.querySelectorAll(".projdel").forEach((el) => el.addEventListener("click", (event) => {
     event.stopPropagation();
     const id = el.dataset.del;
-    const card = el.closest(".proj-swipe");
+    const card = el.closest(".proj");
     const title = card ? (card.querySelector(".projtitle") || {}).textContent || "" : "";
-    closeProjectSwipes();
     deleteProject(id, title);
   }));
-  bindProjectSwipe();
-  renderMobileProjects();
-  updateMobilePrepareButton();
-}
-
-function closeProjectSwipes(except) {
-  document.querySelectorAll(".proj-swipe.open").forEach((wrap) => {
-    if (wrap === except) return;
-    wrap.classList.remove("open");
-    const card = wrap.querySelector(".proj");
-    if (card) card.style.transform = "";
-  });
-}
-
-function bindProjectSwipe() {
-  document.querySelectorAll(".proj-swipe").forEach((wrap) => {
-    let sx = 0, sy = 0, active = false, moved = false;
-    wrap.addEventListener("touchstart", (e) => {
-      if (e.touches.length !== 1) { active = false; return; }
-      sx = e.touches[0].clientX; sy = e.touches[0].clientY;
-      active = true; moved = false;
-      e.stopPropagation();
-    }, { passive: true });
-    wrap.addEventListener("touchmove", (e) => {
-      if (!active || e.touches.length !== 1) return;
-      const dx = e.touches[0].clientX - sx;
-      const dy = e.touches[0].clientY - sy;
-      if (Math.abs(dx) < 8 || Math.abs(dx) <= Math.abs(dy)) return;
-      moved = true;
-      e.preventDefault();
-      e.stopPropagation();
-      const card = wrap.querySelector(".proj");
-      const base = wrap.classList.contains("open") ? -76 : 0;
-      const shift = Math.max(-76, Math.min(0, base + dx));
-      if (card) card.style.transform = "translateX(" + shift + "px)";
-    }, { passive: false });
-    const finish = (e) => {
-      if (!active) return;
-      active = false;
-      const touch = (e.changedTouches && e.changedTouches[0]) || null;
-      const dx = touch ? touch.clientX - sx : 0;
-      const card = wrap.querySelector(".proj");
-      if (card) card.style.transform = "";
-      if (moved && dx < -36) {
-        closeProjectSwipes(wrap);
-        wrap.classList.add("open");
-        S.suppressProjectClick = Date.now() + 350;
-      } else if (moved && dx > 36) {
-        wrap.classList.remove("open");
-        S.suppressProjectClick = Date.now() + 250;
-      }
-      if (moved) e.stopPropagation();
-    };
-    wrap.addEventListener("touchend", finish, { passive: true });
-    wrap.addEventListener("touchcancel", finish, { passive: true });
-  });
 }
 
 function showAppConfirm(title, message, okLabel) {
@@ -981,15 +1067,11 @@ async function doImport(path) {
 }
 
 async function selectBook(id) {
+  if (S.bookId === id && $("workspace") && !$("workspace").hidden) return;
   if (S.lastDetectionBook && S.lastDetectionBook !== id) S.langDetection = null;
   S.lastDetectionBook = id;
   saveReadPosition();
-  if (S.timer) { clearInterval(S.timer); S.timer = null; }
-  if (S.trialTimer) { clearInterval(S.trialTimer); S.trialTimer = null; }
-  if (AI_REVIEW_TIMER) { clearInterval(AI_REVIEW_TIMER); AI_REVIEW_TIMER = null; }
-  S.taskRunning = false; S.cancelling = false; S.paused = false;
   S.bookId = id; S.offset = 0; S.unitId = "";
-  S.loadedTabs = {};
   const infoInput = $("translatorInfo");
   if (infoInput) {
     try { infoInput.value = localStorage.getItem("et.translatorInfo." + id) || ""; }
@@ -1001,9 +1083,8 @@ async function selectBook(id) {
   $("empty").hidden = true; $("workspace").hidden = false;
   requestAnimationFrame(() => { movePrepSlider(); moveTermsSlider(); });
   syncWorkConn();
-  if (!S.projects || !S.projects.length) await loadProjects();
   const [book, cfg] = await Promise.all([
-    api("/api/books/" + encodeURIComponent(id) + "?limit=0"),
+    api("/api/books/" + encodeURIComponent(id)),
     api("/api/books/" + encodeURIComponent(id) + "/settings")
   ]);
   $("bookTitle").textContent = book.title;
@@ -1023,6 +1104,10 @@ async function selectBook(id) {
   S.liveSeen = {}; S.liveTick = 0;
   S.previewFirstOffset = 0; S.previewNextOffset = 0; S.previewChapterDoc = "";
   S.searchHighlight = null;
+  S.names = { items: [], total: 0, locked: 0, suggested: 0, keep_original: 0 };
+  S.residues = []; S.residueCursor = -1; S.residuesFor = "";
+  renderNames();
+  applyResidueMarks();
   setReadSpeedReport(false);
   if (S.readProgressTimer) { clearTimeout(S.readProgressTimer); S.readProgressTimer = null; }
   if ($("readProgress")) $("readProgress").hidden = true;
@@ -1030,32 +1115,21 @@ async function selectBook(id) {
   $("btnCancelAll").hidden = true;
   fillSettings(cfg.settings);
   renderPdfQuality();
-  // 首屏只渲染项目元数据，其余按 Tab 懒加载，避免手机端并发轰炸本地引擎。
+  // Only the units are on the critical path. Panels that are not visible load
+  // when their tab opens; kicking off ten requests here made the *next* project
+  // click queue behind them in the browser's six-connection limit.
+  // The prep screen does not show any text, so opening a project only needs
+  // metadata: the read tab calls loadUnits() itself. Loading 60 units eagerly
+  // here cost ~1s on Android for no visible benefit.
   S.unitsLoaded = false;
   if ($("units")) $("units").innerHTML = "";
-  if (isMobileLayout()) {
-    const p0 = selectedProjectProgress();
-    S.autoOpenedRead = Boolean(p0 && p0.done > 0 && p0.done < p0.total);
-    refreshReadResumeState().then((resumeState) => {
-      if (S.bookId !== id) return;
-      if (resumeState && resumeState.autoOpenRead && !S.autoOpenedRead) {
-        S.autoOpenedRead = true;
-        if (typeof mobileGo === "function" && S.mobileScreen === "prepare") mobileGo("read");
-      }
-    }).catch(() => {});
-  } else {
-    const resumeState = await refreshReadResumeState();
-    S.autoOpenedRead = Boolean(resumeState && resumeState.autoOpenRead);
-    if (S.autoOpenedRead) switchTab("read");
-    else if (S.view === "read") await loadUnits();
-  }
-  setTimeout(() => {
-    if (S.bookId !== id) return;
-    loadChapters(true, true).catch(() => {});
-    loadSpeed(true).catch(() => {});
-  }, 150);
-  if (S.view === "work" && !$("tab-images").hidden) await loadImages(false);
-  if (S.view === "work" && !$("tab-source").hidden) await loadSource();
+  if (S.view === "read") await loadUnits();
+  // Update the existing card highlight locally instead of issuing another
+  // project-list request that would occupy a connection during rapid clicks.
+  document.querySelectorAll("#projects .proj").forEach((el) =>
+    el.classList.toggle("active", el.dataset.id === id));
+  if (S.view === "work" && !$("tab-images").hidden) loadImages(false).catch(() => {});
+  if (S.view === "work" && !$("tab-source").hidden) loadSource().catch(() => {});
 }
 
 const EXPORT_FORMAT_FALLBACK = [
@@ -1121,7 +1195,14 @@ function applyFormatUI(book) {
 
 function fillSettings(cfg) {
   S.settingsDefaults = { ...(cfg || {}) };
-  $("sourceLanguage").value = cfg.source_language || "en";
+  fillLangSelect("sourceLanguage", "sourceLanguageCustom", cfg.source_language || "en");
+  fillLangSelect("targetLanguage", "targetLanguageCustom", cfg.target_language || "zh-Hans");
+  const tgtLang = resolveSelectedLang("targetLanguage", "targetLanguageCustom") || "zh-Hans";
+  $("scriptConvertMode").value = SCRIPT_CONVERT_MODES.indexOf(String(cfg.script_convert_mode || "")) >= 0
+    ? cfg.script_convert_mode : "auto";
+  $("preserveSourceTerms").checked = cfg.preserve_source_terms == null
+    ? (tgtLang === "zh-Hans") : !!cfg.preserve_source_terms;
+  updateLanguagePairUI(false);
   $("pdfQualityBlock").checked = cfg.pdf_quality_block !== false;
   $("pdfRepairBreaks").checked = cfg.pdf_repair_breaks !== false;
   $("pdfThreshold").value = cfg.pdf_gibberish_threshold == null ? 0.28 : cfg.pdf_gibberish_threshold;
@@ -1142,6 +1223,7 @@ function fillSettings(cfg) {
   $("foreignPolicy").value = cfg.foreign_language_policy || "keep_annotate";
   $("chineseVariant").value = cfg.chinese_variant || "none";
   $("includeAppendix").checked = cfg.include_image_appendix !== false;
+  $("crossTemplateRecall").checked = cfg.cross_template_recall !== false;
   $("exportAppendix").checked = cfg.include_image_appendix !== false;
   const policy = cfg.image_policy || "keep_images";
   document.querySelectorAll('input[name="imagePolicy"]').forEach((r) => { r.checked = r.value === policy; });
@@ -1157,8 +1239,14 @@ function readSettings(forceConfirm) {
     const [target, forbidden] = (right || "").split("|").map((x) => x.trim());
     return { source: left || "", target: target || "", status: "locked", forbidden: forbidden ? forbidden.split(/[,，]/).map((x) => x.trim()).filter(Boolean) : [] };
   }).filter((e) => e.source && e.target);
+  const src = resolveSelectedLang("sourceLanguage", "sourceLanguageCustom") || "en";
+  const tgt = resolveSelectedLang("targetLanguage", "targetLanguageCustom") || "zh-Hans";
   return {
-    source_language: $("sourceLanguage").value || "en",
+    source_language: src,
+    target_language: tgt,
+    script_convert_mode: ($("scriptConvertMode") && $("scriptConvertMode").value) || "auto",
+    preserve_source_terms: isChineseScriptPair(src, tgt)
+      ? !!($("preserveSourceTerms") && $("preserveSourceTerms").checked) : null,
     pdf_quality_block: $("pdfQualityBlock").checked,
     pdf_repair_breaks: $("pdfRepairBreaks").checked,
     pdf_gibberish_threshold: $("pdfThreshold").value === "" ? 0.28 : Number($("pdfThreshold").value),
@@ -1186,6 +1274,7 @@ function readSettings(forceConfirm) {
     annotation_per_paragraph: $("draftAnnot").checked,
     annotation_scope: "hard_terms",
     annotate_person_names: $("draftNames").checked,
+    cross_template_recall: $("crossTemplateRecall").checked,
     image_policy: document.querySelector('input[name="imagePolicy"]:checked').value,
     image_confirmed: !!(S.imageConfirmed || S.imageTouched || forceConfirm),
     include_image_appendix: $("includeAppendix").checked,
@@ -1295,8 +1384,8 @@ function renderStats(elId, t) {
 
 /* ---------------- completion notices ---------------- */
 
-function notifyCompletion(key, title, body, bad) {
-  if (!S.notifyEnabled || !key || S.notified[key]) return;
+function notifyCompletion(key, title, body, bad, force) {
+  if ((!S.notifyEnabled && !force) || !key || S.notified[key]) return;
   S.notified[key] = true;
   let host = document.getElementById("completionToast");
   if (!host) {
@@ -1380,8 +1469,8 @@ async function pollTrial() {
   _pollTrialInflight = true;
   let t;
   try {
-  try { t = await api("/api/books/" + encodeURIComponent(S.bookId) + "/trial/task"); }
-  catch (e) { return; }
+    try { t = await api("/api/books/" + encodeURIComponent(S.bookId) + "/trial/task"); }
+    catch (e) { return; }
   S.lastTrial = t;
   renderStatusBar();
   S.speedTick = (S.speedTick || 0) + 1;
@@ -1631,23 +1720,21 @@ async function refreshReadResumeState() {
     $("readResumeRow").hidden = true;
     if (task.kind !== "trial" && !S.taskRunning && !S.cancelling) {
       S.taskRunning = true;
-      syncAndroidBackgroundService();
       S.lastTask = task;
       $("btnCancel").hidden = false; $("btnCancel").disabled = false; $("btnCancel").textContent = "暂停";
       $("btnCancelAll").hidden = false; $("btnCancelAll").disabled = false;
       updateReadProgress(task, true);
       renderStatusBar();
       if (S.timer) clearInterval(S.timer);
-      S.timer = setInterval(pollTask, androidUi() ? 2200 : 1000);
+      S.timer = setInterval(pollTask, 1000);
     }
-    return { autoOpenRead: task.kind !== "trial" };
+    return;
   }
   if (task.state === "cancelled" && !task.hard_cancelled) {
     S.taskRunning = false;
     S.paused = true;
     const p0 = selectedProjectProgress();
-    const canResume = Boolean(p0 && p0.done > 0 && p0.done < p0.total);
-    if (canResume) {
+    if (p0 && p0.done > 0 && p0.done < p0.total) {
       $("readResumeMeta").textContent = "已暂停 · 已完成 " + p0.done + " / " + p0.total +
         " 段 · 从第 " + (p0.done + 1) + " 段继续";
       $("readResumeRow").hidden = false;
@@ -1660,12 +1747,12 @@ async function refreshReadResumeState() {
     $("btnCancelAll").textContent = "取消翻译";
     updateReadProgress(task, true);
     renderStatusBar();
-    return { autoOpenRead: canResume };
+    return;
   }
   const p = selectedProjectProgress();
   if (!p || p.done <= 0 || p.done >= p.total) {
     $("readResumeRow").hidden = true;
-    return { autoOpenRead: false };
+    return;
   }
   const meta = "已完成 " + p.done + " / " + p.total + " 段 · 从第 " + (p.done + 1) + " 段继续";
   $("readResumeMeta").textContent = meta;
@@ -1684,7 +1771,6 @@ async function refreshReadResumeState() {
     total: p.total,
     message: "上次翻译已中断",
   }, true);
-  return { autoOpenRead: true };
 }
 
 const SPEED_HINTS = {
@@ -1732,31 +1818,6 @@ function startError(message) {
   el.innerHTML = message ? esc(message) : "";
 }
 
-function syncAndroidBackgroundService() {
-  if (!window.AndroidBackground) return;
-  try {
-    if (S.taskRunning && S.bookId) {
-      if (S.androidTranslationWatch !== S.bookId) {
-        AndroidBackground.start(S.bookId);
-        S.androidTranslationWatch = S.bookId;
-      }
-    } else if (S.androidTranslationWatch) {
-      AndroidBackground.stop();
-      S.androidTranslationWatch = "";
-    }
-  } catch (e) {}
-}
-
-function startAndroidWatch(kind, bookId, force) {
-  if (!window.AndroidBackground) return;
-  const key = kind + ":" + (bookId || "");
-  if (!force && S["androidWatch_" + kind] === key) return;
-  try {
-    AndroidBackground.watch(kind, bookId || "");
-    S["androidWatch_" + kind] = key;
-  } catch (e) {}
-}
-
 async function startTranslate(resume) {
   if (!S.bookId) return;
   if (!S.imageConfirmed && !S.imageTouched) {
@@ -1785,13 +1846,10 @@ async function startTranslate(resume) {
     await post("/api/books/" + encodeURIComponent(S.bookId) + "/settings", readSettings());
     await post("/api/books/" + encodeURIComponent(S.bookId) + "/translate", { resume });
     S.taskRunning = true; S.cancelling = false; S.paused = false; S.speedTick = 0;
-    syncAndroidBackgroundService();
     S.speedLevel = "precise";
     showQuickExport(false);
     if (S.trialTimer) { clearInterval(S.trialTimer); S.trialTimer = null; }
     switchTab("read");
-    S.mobileTranslationStarted = true;
-    if (document.body.classList.contains("mobile-app")) mobileGo("read");
     const projectProgress = selectedProjectProgress();
     updateReadProgress({state: "running", done: 0, total: 0,
                         overall_done: projectProgress ? projectProgress.done : 0,
@@ -1802,14 +1860,13 @@ async function startTranslate(resume) {
     renderNotice(null, "noticeBox");
     out("trialOut", "任务已启动");
     if (S.timer) clearInterval(S.timer);
-    S.timer = setInterval(pollTask, androidUi() ? 2200 : 1000);
+    S.timer = setInterval(pollTask, 1000);
     pollTask();
   } catch (e) {
     const message = "无法开始翻译：" + (e.message || "未知错误");
     startError(message);
     switchTab("settings");
     switchPrep(/图片处理/.test(message) ? "requirements" : "trial");
-    if (document.body.classList.contains("mobile-app")) mobileGo("prepare");
     out("trialOut", "<span class='warn'>" + esc(message) + "</span>");
     if (/图片处理/.test(message)) {
       const panel = document.querySelector('input[name="imagePolicy"]').closest(".panel");
@@ -1879,13 +1936,9 @@ async function cancelTranslateHard() {
     $("btnCancelAll").hidden = false;
     $("btnCancel").hidden = false;
     $("btnCancel").textContent = "暂停";
-    if (!S.timer) S.timer = setInterval(pollTask, androidUi() ? 2200 : 1000);
+    if (!S.timer) S.timer = setInterval(pollTask, 1000);
     out("trialOut", "<span class='warn'>彻底取消失败：" + esc(e.message) + "</span>");
   }
-}
-
-function androidUi() {
-  return document.body.classList.contains("android-app");
 }
 
 let _pollTaskInflight = false;
@@ -1900,10 +1953,6 @@ async function pollTask() {
   // interpret terminal states as a finished book translation.
   if (t.kind === "trial") return;
   S.lastTask = t;
-  if (window.AndroidBackground) {
-    if (t.state === "running" && t.running !== false) syncAndroidBackgroundService();
-    else AndroidBackground.stop();
-  }
   if (t.state === "running" && t.running === false) {
     // The process was force-closed or the worker died: stop the dead poll and
     // show the resumable interrupted state from saved project progress.
@@ -1918,10 +1967,10 @@ async function pollTask() {
   if (t.state === "running") $("readResumeRow").hidden = true;
   updateReadProgress(t);
   S.liveTick = (S.liveTick || 0) + 1;
-  if (S.liveTick % (androidUi() ? 6 : 2) === 0) refreshLivePreview();
+  if (S.liveTick % 2 === 0) refreshLivePreview();
   renderStatusBar();
   S.speedTick = (S.speedTick || 0) + 1;
-  if (S.speedTick % (androidUi() ? 20 : 5) === 0) loadSpeed(true);
+  if (S.speedTick % 5 === 0) loadSpeed(true);
   $("progress").textContent = "[" + (STATE_LABEL[t.state] || t.state || "idle") + "] " +
     (t.done || 0) + "/" + (t.total || 0) + " 段 · " + (t.message || "") +
     (t.failures && t.failures.length ? " · 失败 " + t.failures.length : "");
@@ -1954,6 +2003,7 @@ async function pollTask() {
     refreshReadResumeState().catch(() => {});
     await Promise.all([loadUnits(), loadProjects(), loadReport(), loadTerms(true),
                        loadChapters(true), loadNames(true), loadSpeed(true)]);
+    await loadResidues();
     await refreshReadResumeState();
     autoScanDoubts(t);
   }
@@ -1980,9 +2030,16 @@ function mdInline(s) {
   return t;
 }
 
+function autoGrowFeedbackTextarea(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  el.style.height = Math.min(el.scrollHeight, 420) + "px";
+}
+
 function setSelectedText(text) {
   const el = $("selectedText");
   if (!el) return;
+  setTimeout(() => autoGrowFeedbackTextarea(el), 0);
   el.value = text || "";
   // Grow with the selection (up to a reasonable cap) instead of showing only
   // a short window of a long paragraph.
@@ -2468,6 +2525,72 @@ async function loadUnits(append = false) {
   applyResidueMarks();
 }
 
+async function loadResidues() {
+  if (!S.bookId) return;
+  try {
+    const r = await api("/api/books/" + encodeURIComponent(S.bookId) + "/residues");
+    S.residues = r.items || [];
+    S.residueCursor = -1;
+    S.residuesFor = S.bookId;
+    applyResidueMarks();
+  } catch (e) { /* preview still works without residue hints */ }
+}
+
+function applyResidueMarks() {
+  const nav = $("residueNav"), meta = $("residueMeta");
+  if (!nav) return;
+  const ids = new Set((S.residues || []).map((x) => x.unit_id));
+  const currentId = S.residueCursor >= 0 && S.residues[S.residueCursor]
+    ? S.residues[S.residueCursor].unit_id : "";
+  document.querySelectorAll("#units [data-id]").forEach((el) => {
+    el.classList.toggle("residue-unit", ids.has(el.dataset.id));
+    el.classList.toggle("residue-current", el.dataset.id === currentId);
+  });
+  if (nav) nav.hidden = !(S.residues || []).length;
+  if (meta) {
+    const total = (S.residues || []).length;
+    const current = S.residueCursor >= 0 ? S.residueCursor + 1 : 0;
+    meta.textContent = total ? "标红 " + current + " / " + total : "";
+  }
+  const prev = $("btnResiduePrev"), next = $("btnResidueNext");
+  if (prev) prev.disabled = !(S.residues || []).length;
+  if (next) next.disabled = !(S.residues || []).length;
+}
+
+async function jumpResidue(delta) {
+  const items = S.residues || [];
+  if (!items.length) return;
+  let pos = S.residueCursor;
+  pos = pos < 0 ? (delta >= 0 ? 0 : items.length - 1)
+                : (pos + delta + items.length) % items.length;
+  S.residueCursor = pos;
+  const item = items[pos];
+  const target = Math.floor(Number(item.index || 0) / S.limit) * S.limit;
+  S.jumpingResidue = true;
+  try {
+    let el = document.querySelector("#units [data-id='" + CSS.escape(item.unit_id) + "']");
+    if (!el || Number(S.previewFirstOffset) !== target) {
+      S.offset = Math.max(0, target);
+      S.scrollToUnit = item.unit_id;
+      await loadUnits();
+      el = document.querySelector("#units [data-id='" + CSS.escape(item.unit_id) + "']");
+    }
+    const scroller = $("units");
+    if (el && scroller) {
+      // Put the target paragraph at the very top, and suppress the automatic
+      // prepend/append handlers while doing so (they would shift it down).
+      for (let i = 0; i < 2; i++) {
+        const contentTop = el.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+        scroller.scrollTop = Math.max(0, contentTop);
+        await new Promise((r) => setTimeout(r, 60));
+      }
+    }
+  } finally {
+    setTimeout(() => { S.jumpingResidue = false; }, 1200);
+  }
+  applyResidueMarks();
+}
+
 function readPreviewExpanded() {
   const grid = document.querySelector(".readgrid");
   return !!grid && grid.classList.contains("expanded");
@@ -2475,7 +2598,7 @@ function readPreviewExpanded() {
 
 async function maybeAppendPreview(force = false) {
   const scroller = $("units");
-  if (!scroller || !readPreviewExpanded() || S.appending) return;
+  if (!scroller || !readPreviewExpanded() || S.appending || S.jumpingResidue) return;
   if (!S.previewNextOffset || S.previewNextOffset >= (S.total || 0)) return;
   const room = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
   if (!force && room > 180) return;
@@ -2502,7 +2625,7 @@ function prependUnitsHtml(b) {
 
 async function maybePrependPreview(force = false) {
   const scroller = $("units");
-  if (!scroller || !readPreviewExpanded() || S.prepending) return false;
+  if (!scroller || !readPreviewExpanded() || S.prepending || S.jumpingResidue) return false;
   if (!force && scroller.scrollTop > 180) return false;
   const first = Number(S.previewFirstOffset) || 0;
   if (first <= 0) return false;
@@ -2828,8 +2951,14 @@ async function feedback() {
   if (!S.bookId) return;
   out("revisionOut", "生成修订建议中…");
   try {
+    const sync = !!($("feedbackSyncGlossary") && $("feedbackSyncGlossary").checked);
     const r = await post("/api/books/" + encodeURIComponent(S.bookId) + "/feedback", {
-      unit_id: S.unitId, selected_text: $("selectedText").value, comment: $("comment").value, scope: $("scope").value
+      unit_id: S.unitId, selected_text: $("selectedText").value, comment: $("comment").value,
+      scope: $("scope").value,
+      sync_glossary: sync,
+      glossary_kind: ($("feedbackGlossaryKind") || {}).value || "term",
+      glossary_source: sync ? (($("feedbackGlossarySource") || {}).value || "") : "",
+      glossary_target: sync ? (($("feedbackGlossaryTarget") || {}).value || "") : ""
     });
     S.revisionId = r.revision_id;
     $("btnAccept").hidden = false;
@@ -2860,9 +2989,14 @@ async function acceptRevision() {
       patched++;
     }
   }
+  const sync = r.glossary_sync || {};
   out("revisionOut", "<span class='ok'>已应用 " + r.changed + " 处修订，已保存回滚点。" +
-    (patched ? "预览已更新。" : "") + "</span>");
+    (patched ? "预览已更新。" : "") +
+    (sync.ok ? " 已同步" + (sync.kind === "name" ? "人名表" : "术语表") +
+      "：" + esc(sync.source) + " → " + esc(sync.target) + "。" : "") + "</span>");
   if (!patched) await loadUnits();
+  await loadResidues();
+  await Promise.all([loadTerms(true), loadNames(true)]);
   scheduleSaveReadPosition();
   await loadReport();
 }
@@ -3019,9 +3153,33 @@ async function convertChineseVariant() {
   }
 }
 
+function renderExportSummary(r) {
+  const t = r.terminology || {}, im = r.images || {};
+  return "<span class='" + (r.ok ? "ok" : "warn") + "'>" + (r.ok ? "结构校验通过" : "存在结构性问题，请查看报告") + "</span>" +
+    "<div class='card'>输出格式 " + esc(r.format_label || S.formatLabel) + "（" + esc(r.export_extension || S.exportExt) + "） · " +
+    "译文 " + r.translated + "/" + r.units + " 单元 · 注释链接 " + r.valid_links + "/" + r.note_links +
+    " · 返回链接 " + r.backlinks + " · 降级 " + (r.downgraded_units || []).length +
+    " · 术语冲突 " + (t.conflicts || []).length + " · 锁定术语未命中 " + (t.locked_violations || []).length +
+    " · 图片已译 " + (im.translated || 0) + "/" + (im.total || 0) +
+    " · 图片附录 " + (im.appendix_written ? "已写入" : "未写入") +
+    "<br/>消耗 token：" + fmtNum((r.usage || {}).tokens_total || 0) +
+    " · 估算费用 $" + ((r.usage || {}).cost_usd_estimate || 0) +
+    "<br/>输出：" + esc(r.export_path) + "</div>" +
+    (r.warning ? "<span class='warn'>" + esc(r.warning) + "</span><br/>" : "") +
+    esc(r.disclaimer || "");
+}
+
+function renderExportProgress(stage, message, percent) {
+  const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+  out("exportOut", "<div class='export-progress-wrap'>" +
+    "<div><span class='et-spinner'></span> " + esc(message || "正在导出…") +
+    " (" + pct + "%)</div>" +
+    "<div class='export-progress-bar'><span style='width:" + pct + "%'></span></div></div>");
+}
+
 async function exportBook() {
   if (!S.bookId) return;
-  out("exportOut", "导出并校验中…");
+  renderExportProgress("building", "正在生成电子书文件…", 10);
   try {
     if ($("exportDir") && $("exportDir").value.trim()) {
       const savedDir = await saveExportLocation(true);
@@ -3036,27 +3194,49 @@ async function exportBook() {
       localStorage.setItem("et.translatorInfo." + S.bookId,
         ($("translatorInfo") && $("translatorInfo").value.trim()) || "");
     } catch (e) {}
-    const r = await post("/api/books/" + encodeURIComponent(S.bookId) + "/export",
-      { filename: $("exportName").value.trim(),
-        include_image_appendix: $("exportAppendix").checked,
-        translator_info: (($("translatorInfo") && $("translatorInfo").value.trim()) || ""),
-        target_format: wanted });
+    const payload = { filename: $("exportName").value.trim(),
+      include_image_appendix: $("exportAppendix").checked,
+      translator_info: (($("translatorInfo") && $("translatorInfo").value.trim()) || ""),
+      target_format: wanted };
+    const base = "/api/books/" + encodeURIComponent(S.bookId);
+    let r = null;
+    let asyncStarted = false;
+    try {
+      const resp = await fetch(base + "/export-async", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload),
+      });
+      if (resp.status === 404 || resp.status === 405) throw new Error("no-async");
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      asyncStarted = true;
+    } catch (e) {
+      asyncStarted = false;
+    }
+    if (asyncStarted) {
+      const deadline = Date.now() + 30 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await new Promise((res) => setTimeout(res, 400));
+        let st = null;
+        try { st = await api(base + "/export-status"); } catch (e) { continue; }
+        const state = String(st.state || "");
+        if (state === "running" || state === "idle") {
+          renderExportProgress(st.stage || "building", st.message || "正在导出…", st.percent || 10);
+          continue;
+        }
+        if (state === "error") {
+          out("exportOut", "<span class='warn'>" + esc(st.error || "导出失败") + "</span>");
+          return;
+        }
+        if (state === "done") { r = st.result || {}; break; }
+      }
+      if (!r) { out("exportOut", "<span class='warn'>导出超时，请稍后在报告页查看结果。</span>"); return; }
+    } else {
+      r = await post(base + "/export", payload);
+    }
     $("downloadLink").hidden = false;
     $("downloadLink").textContent = "下载 " + (r.download_label || r.format_label || S.formatLabel);
-    $("downloadLink").href = "/api/books/" + encodeURIComponent(S.bookId) + "/download?t=" + Date.now();
-    const t = r.terminology || {}, im = r.images || {};
-    out("exportOut", "<span class='" + (r.ok ? "ok" : "warn") + "'>" + (r.ok ? "结构校验通过" : "存在结构性问题，请查看报告") + "</span>" +
-      "<div class='card'>输出格式 " + esc(r.format_label || S.formatLabel) + "（" + esc(r.export_extension || S.exportExt) + "） · " +
-      "译文 " + r.translated + "/" + r.units + " 单元 · 注释链接 " + r.valid_links + "/" + r.note_links +
-      " · 返回链接 " + r.backlinks + " · 降级 " + (r.downgraded_units || []).length +
-      " · 术语冲突 " + (t.conflicts || []).length + " · 锁定术语未命中 " + (t.locked_violations || []).length +
-      " · 图片已译 " + (im.translated || 0) + "/" + (im.total || 0) +
-      " · 图片附录 " + (im.appendix_written ? "已写入" : "未写入") +
-      "<br/>消耗 token：" + fmtNum((r.usage || {}).tokens_total || 0) +
-      " · 估算费用 $" + ((r.usage || {}).cost_usd_estimate || 0) +
-      "<br/>输出：" + esc(r.export_path) + "</div>" +
-      (r.warning ? "<span class='warn'>" + esc(r.warning) + "</span><br/>" : "") +
-      esc(r.disclaimer || ""));
+    $("downloadLink").href = base + "/download?t=" + Date.now();
+    out("exportOut", renderExportSummary(r));
     await loadReport();
     if (r.calibre && !(r.calibre.installed) && (r.calibre.targets || []).length)
       out("calibreOut", "<span class='warn'>本机未找到 Calibre，本次未生成额外格式。</span>");
@@ -3470,33 +3650,22 @@ function switchTab(name) {
       pane.classList.add("view-enter");
     }
   });
-  const loaded = (S.loadedTabs = S.loadedTabs || {});
-  const firstVisit = !loaded[name];
-  loaded[name] = true;
-  if (name === "source" && (firstVisit || !S.sourceData)) loadSource();
-  if (name === "images" && firstVisit) loadImages(false);
-  if (name === "export") {
-    setReportPolling(true);
-    loadReport();
-    if (firstVisit) { loadCalibre(); loadExportLocation(); }
-  }
+  if (name === "source") loadSource();
+  if (name === "images") loadImages(false);
+  if (name === "export") { setReportPolling(true); loadCalibre(); loadExportLocation(); }
   else setReportPolling(false);
-  if (name === "settings") {
-    renderLangNotice();
-    requestAnimationFrame(movePrepSlider);
-    if (firstVisit) {
-      loadOutline(true); loadTemplates(true); loadNames(true);
-    }
-  }
+  if (name === "settings") { renderLangNotice(); requestAnimationFrame(movePrepSlider); }
   if (name === "read") {
-    if (!S.unitsLoaded) loadUnits();
-    if (firstVisit) { loadAiReview(); loadResidues().catch(() => {}); }
+    loadUnits();
+    loadAiReview();
+    loadChapters(true);
+    if (S.residuesFor !== S.bookId) loadResidues();
     if (S.quickExportReady) showQuickExport(true);
-    else if (firstVisit) refreshQuickExportState();
+    else refreshQuickExportState();
     refreshReadResumeState();
   }
   if (name === "terms") {
-    if (firstVisit) { loadTerms(true); loadMemoryStats(); loadDoubts(true); }
+    loadTerms(true); loadMemoryStats(); loadDoubts(true);
     requestAnimationFrame(moveTermsSlider);
   }
 }
@@ -3882,15 +4051,44 @@ function renderLearnTargets() {
   }
 }
 
+function tplLangOf(t) {
+  const f = (t && t.fields) || {};
+  return {
+    src: String((t && t.source_lang) || f.source_lang || ""),
+    tgt: String((t && t.target_lang) || f.target_lang || ""),
+  };
+}
+
+function tplLangBadgeHtml(t) {
+  const l = tplLangOf(t);
+  const text = (!l.src && !l.tgt) ? "通用" : (langLabel(l.src || "auto") + " → " + langLabel(l.tgt || "auto"));
+  return "<span class='tpl-lang-badge'>" + esc(text) + "</span>";
+}
+
+function tplMatchesTargetFilter(t, filter) {
+  const l = tplLangOf(t);
+  if (!filter) return true;
+  if (filter === "__universal__") return !l.tgt;
+  return l.tgt === filter || !l.tgt;
+}
+
 function renderTemplates(bound) {
-  const list = S.tpl.templates || [];
+  const allTemplates = S.tpl.templates || [];
+  const filterEl = $("tplTargetFilter");
+  const targetFilter = filterEl ? String(filterEl.value || "") : "";
+  const list = allTemplates.filter((t) => tplMatchesTargetFilter(t, targetFilter));
+  if (filterEl && !filterEl.dataset.bound) {
+    filterEl.dataset.bound = "1";
+    filterEl.addEventListener("change", () => renderTemplates(S.tplBound || null));
+  }
   const bid = S.binding.template_id || "";
   $("tplBindSelect").innerHTML = "<option value=''>不绑定模板</option>" + list.map((t) =>
-    "<option value='" + esc(t.id) + "'>" + esc(t.name) + " · " +
+    "<option value='" + esc(t.id) + "'>" + esc(t.name) + " · " + tplLangBadgeHtml(t) + " · " +
     esc((S.tpl.kinds.find((k) => k.id === t.kind) || {}).label || t.kind) +
     (t.parent ? "（继承）" : "") + (t.enabled ? "" : "（已停用）") + "</option>").join("");
   $("tplBindSelect").value = bid;
   const eff = (bound && bound.template) || null;
+  S.tplBound = bound || null;
   $("tplBoundMeta").textContent = eff ? " 当前：" + eff.name : " 未绑定";
   const f = (eff && eff.fields) || {};
   $("tplBoundCard").innerHTML = eff
@@ -3918,6 +4116,218 @@ function renderTemplates(bound) {
   renderReqList();
   if (!S.tplEditId && list.length) S.tplEditId = list[0].id;
   fillTplEditor(tplEdit(S.tplEditId));
+}
+
+/* ---------------- learned-template/v3 craft & exemplar cards ---------------- */
+const CRAFT_DIMENSIONS = ["句法重组", "词性转换", "衔接与断句", "选词与语域",
+  "修辞与节奏", "对话与语气", "专名与文化词", "标点习惯"];
+const CRAFT_CAPS = { genre_craft: 8, universal_craft: 4, exemplars: 6 };
+
+function craftDimensionOptions(selected) {
+  const list = CRAFT_DIMENSIONS.slice();
+  const cur = String(selected || "").trim();
+  if (cur && list.indexOf(cur) < 0) list.unshift(cur);
+  return list.map((d) => "<option value='" + esc(d) + "'" +
+    (d === cur ? " selected" : "") + ">" + esc(d) + "</option>").join("");
+}
+
+function craftCardHtml(row, i, kind) {
+  row = row || {};
+  const genre = kind === "genre_craft";
+  return "<div class='craft-card' data-kind='" + esc(kind) + "' data-i='" + i + "'>" +
+    "<div class='craftrow'>" +
+      "<select class='cdim'>" + craftDimensionOptions(row.dimension) + "</select>" +
+      "<input type='text' class='ctrigger' maxlength='80' placeholder='触发条件（什么情况下用）' value='" + esc(row.trigger || "") + "'/>" +
+      "<button type='button' class='mini cdel'>删除</button>" +
+    "</div>" +
+    "<input type='text' class='coperation' maxlength='180' placeholder='具体手法（怎么改）' value='" + esc(row.operation || "") + "'/>" +
+    "<input type='text' class='cpitfall pitfall-bad' maxlength='120' placeholder='❌ 直译反例（照字面译会怎样）' value='" + esc(row.literal_pitfall || "") + "'/>" +
+    (genre ? "<input type='text' class='cwhy' maxlength='120' placeholder='为什么只适用于这个体裁' value='" + esc(row.why_genre_specific || "") + "'/>" : "") +
+    "</div>";
+}
+
+function exemplarCardHtml(row, i) {
+  row = row || {};
+  const tag = row.scope_tag === "universal" ? "universal" : "genre";
+  return "<div class='exemplar-card' data-i='" + i + "'>" +
+    "<div class='craftrow'>" +
+      "<select class='escope'>" +
+        "<option value='genre'" + (tag === "genre" ? " selected" : "") + ">体裁专属</option>" +
+        "<option value='universal'" + (tag === "universal" ? " selected" : "") + ">跨类型通用</option>" +
+      "</select>" +
+      "<select class='edim'>" + craftDimensionOptions(row.dimension) + "</select>" +
+      "<button type='button' class='mini edel'>删除</button>" +
+    "</div>" +
+    "<input type='text' class='esource' maxlength='160' placeholder='原文' value='" + esc(row.source || "") + "'/>" +
+    "<input type='text' class='epitfall pitfall-bad' maxlength='160' placeholder='❌ 常见直译腔' value='" + esc(row.literal_pitfall || "") + "'/>" +
+    "<input type='text' class='etarget target-good' maxlength='160' placeholder='✅ 本书译法' value='" + esc(row.target || "") + "'/>" +
+    "<input type='text' class='enote' maxlength='100' placeholder='要点（为什么这样译）' value='" + esc(row.note || "") + "'/>" +
+    "</div>";
+}
+
+function craftListHtml(rows, kind) {
+  const list = (rows || []).map((r, i) => craftCardHtml(r, i, kind)).join("");
+  return list || "<div class='cap'>还没有技法条目，点右上角「+ 新增技法」添加。</div>";
+}
+
+function exemplarListHtml(rows) {
+  const list = (rows || []).map((r, i) => exemplarCardHtml(r, i)).join("");
+  return list || "<div class='cap'>还没有对照范例，点右上角「+ 新增对照范例」添加。</div>";
+}
+
+function bindCraftCards(containerId, kind, onChange) {
+  const box = $(containerId);
+  if (!box) return;
+  box.querySelectorAll(".craft-card button.cdel").forEach((el) => {
+    el.onclick = () => {
+      const card = el.closest(".craft-card");
+      if (card) card.remove();
+      if (onChange) onChange();
+    };
+  });
+}
+
+function bindExemplarCards(containerId, onChange) {
+  const box = $(containerId);
+  if (!box) return;
+  box.querySelectorAll(".exemplar-card button.edel").forEach((el) => {
+    el.onclick = () => {
+      const card = el.closest(".exemplar-card");
+      if (card) card.remove();
+      if (onChange) onChange();
+    };
+  });
+}
+
+function addCraftCard(containerId, kind, onChange) {
+  const box = $(containerId);
+  if (!box) return;
+  const count = box.querySelectorAll(".craft-card").length;
+  if (count >= (CRAFT_CAPS[kind] || 8)) {
+    out("parOut", "<span class='warn'>最多 " + (CRAFT_CAPS[kind] || 8) + " 条技法。</span>");
+    return;
+  }
+  if (!box.querySelector(".craft-card")) box.innerHTML = "";
+  box.insertAdjacentHTML("beforeend", craftCardHtml({}, count, kind));
+  bindCraftCards(containerId, kind, onChange);
+  const inputs = box.querySelectorAll(".craft-card:last-child input");
+  if (inputs.length) inputs[0].focus();
+}
+
+function addExemplarCard(containerId, onChange) {
+  const box = $(containerId);
+  if (!box) return;
+  const count = box.querySelectorAll(".exemplar-card").length;
+  if (count >= CRAFT_CAPS.exemplars) {
+    out("parOut", "<span class='warn'>最多 " + CRAFT_CAPS.exemplars + " 条对照范例。</span>");
+    return;
+  }
+  if (!box.querySelector(".exemplar-card")) box.innerHTML = "";
+  box.insertAdjacentHTML("beforeend", exemplarCardHtml({}, count));
+  bindExemplarCards(containerId, onChange);
+  const inputs = box.querySelectorAll(".exemplar-card:last-child input");
+  if (inputs.length) inputs[0].focus();
+}
+
+function collectCraftCards(containerId, kind) {
+  const box = $(containerId);
+  if (!box) return [];
+  const rows = [];
+  box.querySelectorAll(".craft-card").forEach((card) => {
+    const val = (sel) => {
+      const el = card.querySelector(sel);
+      return el ? String(el.value || "").trim() : "";
+    };
+    const row = {
+      dimension: val(".cdim") || "句法重组",
+      trigger: val(".ctrigger").slice(0, 80),
+      operation: val(".coperation").slice(0, 180),
+      literal_pitfall: val(".cpitfall").slice(0, 120),
+    };
+    if (kind === "genre_craft") row.why_genre_specific = val(".cwhy").slice(0, 120);
+    if (!row.trigger && !row.operation) return;
+    rows.push(row);
+  });
+  return rows.slice(0, CRAFT_CAPS[kind] || 8);
+}
+
+function collectExemplarCards(containerId) {
+  const box = $(containerId);
+  if (!box) return [];
+  const rows = [];
+  box.querySelectorAll(".exemplar-card").forEach((card) => {
+    const val = (sel) => {
+      const el = card.querySelector(sel);
+      return el ? String(el.value || "").trim() : "";
+    };
+    const row = {
+      scope_tag: val(".escope") === "universal" ? "universal" : "genre",
+      dimension: val(".edim") || "句法重组",
+      source: val(".esource").slice(0, 160),
+      literal_pitfall: val(".epitfall").slice(0, 160),
+      target: val(".etarget").slice(0, 160),
+      note: val(".enote").slice(0, 100),
+    };
+    if (!row.source && !row.target) return;
+    rows.push(row);
+  });
+  return rows.slice(0, CRAFT_CAPS.exemplars);
+}
+
+function renderQualityWarn(id, text) {
+  const el = $(id);
+  if (!el) return;
+  const msg = String(text || "").trim();
+  el.textContent = msg ? "⚠ " + msg : "";
+  el.hidden = !msg;
+}
+
+function renderCraftBlock(prefix, profile) {
+  profile = profile || {};
+  if ($(prefix + "Genre")) $(prefix + "Genre").value = profile.genre || "";
+  if ($(prefix + "Scope")) $(prefix + "Scope").value = profile.scope || "";
+  renderQualityWarn(prefix + "QualityWarn", profile.quality_warning);
+  if ($(prefix + "GenreCraft")) {
+    $(prefix + "GenreCraft").innerHTML = craftListHtml(profile.genre_craft, "genre_craft");
+    bindCraftCards(prefix + "GenreCraft", "genre_craft");
+  }
+  if ($(prefix + "UniversalCraft")) {
+    $(prefix + "UniversalCraft").innerHTML = craftListHtml(profile.universal_craft, "universal_craft");
+    bindCraftCards(prefix + "UniversalCraft", "universal_craft");
+  }
+  if ($(prefix + "Exemplars")) {
+    $(prefix + "Exemplars").innerHTML = exemplarListHtml(profile.exemplars);
+    bindExemplarCards(prefix + "Exemplars");
+  }
+}
+
+function collectCraftBlock(prefix) {
+  const res = {};
+  if ($(prefix + "Genre")) res.genre = String($(prefix + "Genre").value || "").trim().slice(0, 40);
+  if ($(prefix + "Scope")) res.scope = String($(prefix + "Scope").value || "").trim().slice(0, 200);
+  if ($(prefix + "GenreCraft")) res.genre_craft = collectCraftCards(prefix + "GenreCraft", "genre_craft");
+  if ($(prefix + "UniversalCraft")) res.universal_craft = collectCraftCards(prefix + "UniversalCraft", "universal_craft");
+  if ($(prefix + "Exemplars")) res.exemplars = collectExemplarCards(prefix + "Exemplars");
+  return res;
+}
+
+function bindCraftAddButtons(prefix, onChange) {
+  const g = $(prefix + "GenreCraftAdd");
+  if (g) g.onclick = () => addCraftCard(prefix + "GenreCraft", "genre_craft", onChange);
+  const u = $(prefix + "UniversalCraftAdd");
+  if (u) u.onclick = () => addCraftCard(prefix + "UniversalCraft", "universal_craft", onChange);
+  const e = $(prefix + "ExemplarAdd");
+  if (e) e.onclick = () => addExemplarCard(prefix + "Exemplars", onChange);
+}
+
+function studioCraftChanged() {
+  if (!STUDIO.session) return;
+  later("studiocraft", () => saveStudioDetails(true));
+}
+
+function tplCraftChanged() {
+  if (S.tplEditLoading) return;
+  later("tplcraft", () => saveTemplateEdit(true));
 }
 
 function fillTplEditor(t) {
@@ -3949,7 +4359,14 @@ function fillTplEditor(t) {
   $("tplPoints").value = f.points_per_chapter === undefined ? "" : f.points_per_chapter;
   $("tplRatio").value = f.key_sentence_ratio === undefined ? "" : f.key_sentence_ratio;
   renderTplGlossary(f.glossary || []);
+  renderCraftBlock("tpl", f.learned_profile || {});
+  bindCraftAddButtons("tpl", tplCraftChanged);
   $("tplEnabled").checked = t.enabled !== false;
+  // Stage 3: cross-template recall opt-in. Custom/new templates default to
+  // true; builtin tpl-* bases default to false when the field is absent.
+  const allowCross = t.allow_cross_recall === undefined
+    ? !/^tpl-/.test(String(t.id || "")) : !!t.allow_cross_recall;
+  $("tplAllowCrossRecall").checked = allowCross;
   $("tplRefPicker").innerHTML = tplRefPickerHtml(t.reference_ids || [], "class='tplref'");
   document.querySelectorAll("#tplRefPicker input.tplref").forEach((el) =>
     el.onchange = () => saveTemplateEdit(true));
@@ -4067,12 +4484,19 @@ function collectTplPayload() {
   const rows = collectTplGlossary();
   if (rows.length) fields.glossary = rows;
   const current = tplEdit(S.tplEditId);
-  const learnedProfile = current && current.fields && current.fields.learned_profile;
-  if (learnedProfile) fields.learned_profile = learnedProfile;
+  const baseProfile = (current && current.fields && current.fields.learned_profile) || {};
+  const craft = collectCraftBlock("tpl");
+  const learnedProfile = Object.assign({}, baseProfile, craft, {
+    schema: "learned-template/v3",
+  });
+  if (!learnedProfile.signals) learnedProfile.signals = {};
+  if (!learnedProfile.provenance) learnedProfile.provenance = {};
+  fields.learned_profile = learnedProfile;
   return {
     id: S.tplEditId, name: $("tplName").value.trim(), kind: $("tplKind").value,
     parent: $("tplParent").value, tags: $("tplTags").value, notes: $("tplNotes").value,
     fields: fields, enabled: $("tplEnabled").checked,
+    allow_cross_recall: $("tplAllowCrossRecall").checked,
     reference_ids: Array.from(document.querySelectorAll("#tplRefPicker input.tplref:checked"))
       .map((x) => x.value)
   };
@@ -4193,6 +4617,8 @@ async function deleteRequirement(id) {
 /* ---------------- template studio + book-local draft ---------------- */
 
 const STUDIO = { session: null, method: [], avoid: [], glossary: [], notes: "",
+                 genre: "", scope: "", quality_warning: "",
+                 genre_craft: [], universal_craft: [], exemplars: [],
                  lastSavedTemplateId: "" };
 
 function lines(text) {
@@ -4430,6 +4856,13 @@ function renderStudio() {
   $("parAvoid").value = (STUDIO.avoid || []).join("\n");
   $("parGlossary").value = (STUDIO.glossary || []).map((g) => g.source + " => " + g.target).join("\n");
   $("parNotes").value = STUDIO.notes || "";
+  renderCraftBlock("par", {
+    genre: STUDIO.genre, scope: STUDIO.scope,
+    quality_warning: STUDIO.quality_warning,
+    genre_craft: STUDIO.genre_craft, universal_craft: STUDIO.universal_craft,
+    exemplars: STUDIO.exemplars,
+  });
+  bindCraftAddButtons("par", studioCraftChanged);
   const methodList = (STUDIO.method || []).map((m, i) =>
     "<div class='methoditem'><span>" + esc(m) + "</span>" +
     "<button class='mini del' data-kind='method' data-i='" + i + "'>删除</button></div>").join("");
@@ -4565,6 +4998,12 @@ function applySession(s) {
   STUDIO.avoid = (s.avoid || []).slice();
   STUDIO.glossary = (s.glossary || []).slice();
   STUDIO.notes = s.notes || "";
+  STUDIO.genre = s.genre || "";
+  STUDIO.scope = s.scope || "";
+  STUDIO.quality_warning = s.quality_warning || "";
+  STUDIO.genre_craft = (s.genre_craft || []).slice();
+  STUDIO.universal_craft = (s.universal_craft || []).slice();
+  STUDIO.exemplars = (s.exemplars || []).slice();
   renderStudio();
 }
 
@@ -4811,12 +5250,6 @@ async function loadQueue() {
     const items = r.items || [];
     const signature = JSON.stringify(items);
     S.queueItems = items;
-    if (window.AndroidBackground && items.some((x) =>
-        x.status === "running" || x.status === "queued")) {
-      startAndroidWatch("template_learn", "");
-    } else {
-      S.androidWatch_template_learn = "";
-    }
     renderStatusBar();
     $("queueMeta").textContent = items.length ? " " + items.length + " 项" : " 暂无任务";
     if (signature === S.queueSignature && S.queueRendered) return;
@@ -4860,13 +5293,18 @@ async function loadQueue() {
           "<div class='cap'>" + esc(j.stage || (j.status === "running" ? "学习中" : "等待开始")) +
           " " + (j.status === "running" ? pct : 0) + "%</div>"
         : (j.status === "done" ? "<div class='qprogress done'><div style='width:100%'></div></div>" : "");
-      const actions = (j.status === "draft" || j.status === "queued" || j.status === "running")
-        ? "<button class='mini qcancel'>" + (j.status === "running" ? "取消当前学习" : "取消") + "</button>"
-        : (j.status === "done"
-          ? "<button class='mini qopen'>查看结果</button>" +
-            "<button class='mini qmergepick'>合并到模板</button>"
-          : (j.status === "failed" ? "<button class='mini qretry'>重试</button>" :
-            (j.status === "cancelled" ? "<button class='mini qdelete'>删除记录</button>" : "")));
+      const deleteBtn = "<button class='mini qdelete' type='button'>删除</button>";
+      let actions = "";
+      if (j.status === "draft") actions = deleteBtn;
+      else if (j.status === "queued" || j.status === "running")
+        actions = "<button class='mini qcancel' type='button'>" +
+          (j.status === "running" ? "取消当前学习" : "取消") + "</button>";
+      else if (j.status === "done")
+        actions = "<button class='mini qopen' type='button'>查看结果</button>" +
+          "<button class='mini qmergepick' type='button'>合并到模板</button>" + deleteBtn;
+      else if (j.status === "failed")
+        actions = "<button class='mini qretry' type='button'>重试</button>" + deleteBtn;
+      else if (j.status === "cancelled") actions = deleteBtn;
       return "<div class='reqitem qitem' data-id='" + esc(j.id) + "'>" +
         "<b>" + esc(j.name || "未命名待办") + "</b> <span class='tag2'>" + status + "</span>" +
         timingLine +
@@ -4895,6 +5333,8 @@ async function loadQueue() {
     $("queueList").querySelectorAll(".qdelete").forEach((el) => {
       el.onclick = async (e) => {
         e.stopPropagation();
+        if (typeof showAppConfirm === "function" &&
+            !await showAppConfirm("删除待办", "从待办队列移除这一条记录？不会删除已经生成的分析结果。", "删除")) return;
         el.disabled = true;
         try {
           await api("/api/template-studio/queue/" +
@@ -5021,6 +5461,10 @@ async function addLearnJob() {
   const idx = ($("queueList").querySelectorAll(".qitem").length || 0) + 1;
   fd.append("name", $("parName").value.trim() || ("待办 " + idx));
   fd.append("book_id", bookId);
+  const _refSrc = ($("refSourceLang") && $("refSourceLang").value) || "";
+  const _refTgt = ($("refTargetLang") && $("refTargetLang").value) || "";
+  if (_refSrc && _refSrc !== "auto") fd.append("source_lang", _refSrc);
+  if (_refTgt && _refTgt !== "auto") fd.append("target_lang", _refTgt);
 
   fd.append("use_model", $("learnUseModel").checked ? "true" : "false");
   fd.append("learn_level", ($("learnLevel") && $("learnLevel").value) || "standard");
@@ -5053,7 +5497,6 @@ async function startLearnQueue() {
     fd.append("instruction", ($("learnFocus") && $("learnFocus").value.trim()) || "");
     fd.append("reference_template_id", ($("learnReferenceTemplate") && $("learnReferenceTemplate").value) || "");
     await api("/api/template-studio/queue/start", { method: "POST", body: fd });
-    if (window.AndroidBackground) startAndroidWatch("template_learn", "");
     out("queueOut", "<span class='ok'>已开始按顺序学习待办队列。</span>");
     await loadQueue();
   } catch (e) {
@@ -5062,11 +5505,17 @@ async function startLearnQueue() {
 }
 
 function studioDetails() {
+  const craft = collectCraftBlock("par");
   return {
     method: lines($("parMethod").value),
     avoid: lines($("parAvoid").value),
     notes: $("parNotes").value,
     glossary: parseGlossaryText($("parGlossary").value),
+    genre: craft.genre || "",
+    scope: craft.scope || "",
+    genre_craft: craft.genre_craft || [],
+    universal_craft: craft.universal_craft || [],
+    exemplars: craft.exemplars || [],
   };
 }
 
@@ -5078,6 +5527,10 @@ async function saveStudioDetails(silent) {
     STUDIO.session = r.session || STUDIO.session;
     STUDIO.method = d.method; STUDIO.avoid = d.avoid;
     STUDIO.glossary = d.glossary; STUDIO.notes = d.notes;
+    STUDIO.genre = d.genre; STUDIO.scope = d.scope;
+    STUDIO.genre_craft = d.genre_craft; STUDIO.universal_craft = d.universal_craft;
+    STUDIO.exemplars = d.exemplars;
+    STUDIO.quality_warning = STUDIO.session.quality_warning || STUDIO.quality_warning || "";
     if (!silent) out("parOut", "<span class='ok'>修改已保存。</span>");
   } catch (e) { out("parOut", "<span class='warn'>" + esc(e.message) + "</span>"); }
 }
@@ -5635,7 +6088,7 @@ function setupAutoSave() {
   ["tplName", "tplKind", "tplParent", "tplTags", "tplNotes", "tplCustom",
    "tplCustomClear", "tplStyle", "tplSyntax", "tplRhetoric", "tplRecall",
    "tplAnnot", "tplNames",
-   "tplPoints", "tplRatio", "tplEnabled"].forEach((id) => {
+   "tplPoints", "tplRatio", "tplEnabled", "tplAllowCrossRecall"].forEach((id) => {
     const el = $(id);
     if (!el) return;
     const ev = (el.tagName === "SELECT" || el.type === "checkbox") ? "change" : "input";
@@ -5650,7 +6103,7 @@ function setupAutoSave() {
   // Book-local temporary template: same debounce/blur rule, but its own
   // endpoint so it never becomes a global template by accident.
   ["draftCustom", "draftStyle", "draftSyntax", "draftRhetoric", "draftRecall",
-   "draftAnnot", "draftNames", "draftGlossary"].forEach((id) => {
+   "draftAnnot", "draftNames", "draftGlossary", "crossTemplateRecall"].forEach((id) => {
     const el = $(id);
     if (!el) return;
     const ev = (el.tagName === "SELECT" || el.type === "checkbox") ? "change" : "input";
@@ -5869,6 +6322,7 @@ function bind() {
   $("navWeb").onclick = () => showView("web");
   if ($("navPdfOcr")) $("navPdfOcr").onclick = () => showView("pdfocr");
   $("navConnect").onclick = () => showView("connect");
+  if ($("ocrMode")) $("ocrMode").onchange = togglePdfOcrMode;
   if ($("btnOcrEstimate")) $("btnOcrEstimate").onclick = estimatePdfOcr;
   if ($("btnOcrStart")) $("btnOcrStart").onclick = startPdfOcr;
   if ($("btnOcrResume")) $("btnOcrResume").onclick = () => resumePdfOcr();
@@ -6087,9 +6541,7 @@ $("btnFeedbackToggle").onclick = () => {
     $("btnFeedbackToggle").setAttribute("aria-expanded", "true");
     $("btnFeedbackToggle").title = "收回修改意见";
     $("btnFeedbackToggle").setAttribute("aria-label", "收回修改意见");
-    // On Android the software keyboard would consume the first back press;
-    // leave the field unfocused so back closes the feedback panel directly.
-    if (!window.matchMedia("(max-width:700px)").matches) $("comment").focus();
+    $("comment").focus();
   }
 };
 document.querySelectorAll("#readFontControls [data-font]").forEach((btn) => {
@@ -6195,6 +6647,8 @@ document.addEventListener("keydown", (e) => {
 $("btnModeMd").onclick = () => setReadMode("md");
 $("previewChapter").onchange = jumpToPreviewChapter;
   $("btnReadSearch").onclick = searchBookText;
+  $("btnResiduePrev").onclick = () => jumpResidue(-1);
+  $("btnResidueNext").onclick = () => jumpResidue(1);
   $("btnSearchClose").onclick = closeSearchResults;
   $("readSearchResults").addEventListener("scroll", maybeLoadSearchMore, { passive: true });
   $("readSearch").onkeydown = (e) => { if (e.key === "Enter") searchBookText(); };
@@ -6217,6 +6671,12 @@ $("previewChapter").onchange = jumpToPreviewChapter;
   $("btnCopyMd").onclick = copyMarkdown;
   $("btnDownloadMd").onclick = downloadMarkdown;
   $("btnFeedback").onclick = feedback;
+["selectedText", "comment"].forEach((id) => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener("input", () => autoGrowFeedbackTextarea(el));
+  autoGrowFeedbackTextarea(el);
+});
   $("btnAccept").onclick = acceptRevision;
   $("btnRollback").onclick = async () => {
     try { await post("/api/books/" + encodeURIComponent(S.bookId) + "/rollback", {}); await loadUnits(); out("revisionOut", "<span class='ok'>已回滚。</span>"); }
@@ -6429,598 +6889,10 @@ function finishSplash() {
 
 setupTips(); restoreLocal(); setupAutoSave();
 setupWindowControls();
-/* ---------------- Android 返回键 / 手势返回 ---------------- */
-function promptExitApp() {
-  if (S.exitPromptOpen) return;
-  S.exitPromptOpen = true;
-  showAppConfirm("退出电子书翻译台？", "当前项目会自动保存。确定退出应用吗？", "退出").then((ok) => {
-    S.exitPromptOpen = false;
-    if (ok && window.AndroidBack && AndroidBack.exitApp) AndroidBack.exitApp();
-  });
-}
-
-function ETMobileBack() {
-  const ocrJobModal = $("ocrJobModal");
-  if (ocrJobModal && !ocrJobModal.hidden) { ocrJobModal.hidden = true; return "handled"; }
-  const incomingModal = $("appIncomingModal");
-  if (incomingModal && !incomingModal.hidden) { incomingModal.hidden = true; return "handled"; }
-  const appConfirm = $("appConfirm");
-  if (appConfirm && !appConfirm.hidden) {
-    const c = $("appConfirmCancel");
-    if (c) c.click(); else appConfirm.hidden = true;
-    return "handled";
-  }
-  const confirm = $("appConfirm");
-  if (confirm && !confirm.hidden) { $("appConfirmCancel").click(); return "handled"; }
-  const aiEdit = $("aiEditOverlay");
-  if (aiEdit && !aiEdit.hidden) { closeAiEdit(); return "handled"; }
-  const aiUnit = $("aiUnitOverlay");
-  if (aiUnit && !aiUnit.hidden) { closeAiUnit(); return "handled"; }
-  const dict = $("dictPopup");
-  if (dict && !dict.hidden) { closeDictionary(); return "handled"; }
-  const modal = document.querySelector(".modal-backdrop:not([hidden])");
-  if (modal) { modal.hidden = true; return "handled"; }
-  const search = $("searchResultsWrap");
-  if (search && !search.hidden) { closeSearchResults(); return "handled"; }
-  const grid = document.querySelector(".readgrid");
-  if (grid && grid.classList.contains("feedback-open")) {
-    $("btnFeedbackToggle").click();
-    return "handled";
-  }
-  if (grid && grid.classList.contains("mobile-preview-menu-open")) {
-    // Back from preview settings must leave the enlarged preview and return to
-    // the normal desktop, not merely close the settings sheet.
-    const close = $("btnMobilePreviewClose");
-    if (close) close.click();
-    else grid.classList.remove("expanded", "mobile-preview-menu-open");
-    return "handled";
-  }
-  if (grid && grid.classList.contains("expanded")) {
-    const close = $("btnMobilePreviewClose");
-    if (close) close.click();
-    else grid.classList.remove("expanded");
-    return "handled";
-  }
-  const sidebar = $("mobileSidebar");
-  if (sidebar && (!sidebar.hidden || sidebar.classList.contains("open"))) { mobileCloseSidebar(); return "handled"; }
-  if (document.body.classList.contains("mobile-app")) {
-    const screen = S.mobileScreen || "home";
-    if (screen === "prepare") { mobileGo("projects"); return "handled"; }
-    if (screen === "read") { mobileGo("prepare"); return "handled"; }
-    if (["images", "terms", "export"].includes(screen)) { mobileGo("read"); return "handled"; }
-    if (["projects", "templates", "web", "pdfocr", "connect"].includes(screen)) { mobileGo("home"); return "handled"; }
-  }
-  const openSwipe = document.querySelector(".proj-swipe.open");
-  if (openSwipe) { closeProjectSwipes(); return "handled"; }
-  const drawer = document.querySelector("details[open]");
-  if (drawer) { drawer.open = false; return "handled"; }
-  if (S.view && S.view !== "work") { showView("work"); return "handled"; }
-  promptExitApp();
-  return "handled";
-}
-window.ETMobileBack = ETMobileBack;
-
-/* 主界面左右滑动已按用户要求移除；只保留准备/术语页内部滑块。 */
-
-document.addEventListener("click", (event) => {
-  if (!event.target.closest || !event.target.closest(".proj-swipe")) closeProjectSwipes();
-});
-
-/* ---------------- 标红待处理文本 ---------------- */
-async function loadResidues() {
-  if (!S.bookId) return;
-  try {
-    const r = await api("/api/books/" + encodeURIComponent(S.bookId) + "/residues");
-    S.residues = r.items || [];
-    S.residueCursor = -1;
-    applyResidueMarks();
-  } catch (e) { /* preview still works without residue hints */ }
-}
-
-function applyResidueMarks() {
-  const nav = $("mobileResidueNav"), meta = $("mobileResidueMeta");
-  const ids = new Set((S.residues || []).map((x) => x.unit_id));
-  const currentId = S.residueCursor >= 0 && S.residues[S.residueCursor]
-    ? S.residues[S.residueCursor].unit_id : "";
-  document.querySelectorAll("#units [data-id]").forEach((el) => {
-    el.classList.toggle("residue-unit", ids.has(el.dataset.id));
-    el.classList.toggle("residue-current", el.dataset.id === currentId);
-  });
-  const inRead = S.mobileScreen === "read";
-  if (nav) nav.hidden = !((S.residues || []).length && inRead);
-  if (meta) {
-    const total = (S.residues || []).length;
-    const current = S.residueCursor >= 0 ? S.residueCursor + 1 : 0;
-    meta.textContent = total ? "标红 " + current + "/" + total : "";
-  }
-  const prev = $("btnMobileResiduePrev"), next = $("btnMobileResidueNext");
-  if (prev) prev.disabled = !(S.residues || []).length;
-  if (next) next.disabled = !(S.residues || []).length;
-}
-
-async function jumpResidue(delta) {
-  const items = S.residues || [];
-  if (!items.length) return;
-  let pos = S.residueCursor;
-  pos = pos < 0 ? (delta >= 0 ? 0 : items.length - 1)
-                : (pos + delta + items.length) % items.length;
-  S.residueCursor = pos;
-  const item = items[pos];
-  const target = Math.floor(Number(item.index || 0) / S.limit) * S.limit;
-  let el = document.querySelector("#units [data-id='" + CSS.escape(item.unit_id) + "']");
-  if (!el || Number(S.previewFirstOffset) !== target) {
-    S.offset = Math.max(0, target);
-    S.scrollToUnit = item.unit_id;
-    await loadUnits();
-    el = document.querySelector("#units [data-id='" + CSS.escape(item.unit_id) + "']");
-  }
-  if (el) scrollUnitsToPosition(el, 0);
-  applyResidueMarks();
-}
-
-/* ---------------- 手机端重新设计 ---------------- */
-let _mobileSidebarTimer = null;
-
-function mobileCloseSidebar() {
-  const side = $("mobileSidebar"), back = $("mobileSidebarBackdrop");
-  if (side) side.classList.remove("open");
-  if (back) back.classList.remove("open");
-  if (_mobileSidebarTimer) clearTimeout(_mobileSidebarTimer);
-  _mobileSidebarTimer = setTimeout(() => {
-    if (side && !side.classList.contains("open")) side.hidden = true;
-    if (back && !back.classList.contains("open")) back.hidden = true;
-  }, 260);
-}
-
-function mobileOpenSidebar() {
-  const side = $("mobileSidebar"), back = $("mobileSidebarBackdrop");
-  if (_mobileSidebarTimer) { clearTimeout(_mobileSidebarTimer); _mobileSidebarTimer = null; }
-  if (side) {
-    side.hidden = false;
-    void side.offsetWidth;
-    side.classList.add("open");
-  }
-  if (back) {
-    back.hidden = false;
-    void back.offsetWidth;
-    back.classList.add("open");
-  }
-}
-
-function mobileActiveNav(screen) {
-  const key = ({projects:"work", prepare:"work", read:"work", images:"work",
-                terms:"work", export:"work", templates:"templates",
-                web:"web", pdfocr:"pdfocr", connect:"connect"})[screen] || "";
-  document.querySelectorAll(".mobile-nav").forEach((b) =>
-    b.classList.toggle("active", b.dataset.mobileNav === key));
-}
-
-function updateAndroidBatteryHint() {
-  const dst = $("mobileHomeOverview");
-  if (!dst || !window.AndroidBackground || typeof AndroidBackground.isIgnoringBatteryOptimizations !== "function") return;
-  let tip = dst.querySelector(".android-battery-tip");
-  if (!tip) {
-    tip = document.createElement("div");
-    dst.appendChild(tip);
-  }
-  let ok = true;
-  try { ok = Boolean(AndroidBackground.isIgnoringBatteryOptimizations()); } catch (e) { ok = true; }
-  if (ok) {
-    tip.className = "android-battery-tip ok-tip";
-    tip.innerHTML = "<span>后台防杀保活：已开启电池不受限制</span>";
-  } else {
-    tip.className = "android-battery-tip";
-    tip.innerHTML = "<span>为防止锁屏后后台翻译被系统杀掉，请允许「电池不受限制」</span>"
-      + "<button type='button'>立即开启</button>";
-    const btn = tip.querySelector("button");
-    if (btn) btn.onclick = () => {
-      try { AndroidBackground.requestIgnoreBatteryOptimizations(); } catch (e) {}
-    };
-  }
-}
-
-function mobileHomeOverview() {
-  const src = $("workConnDetail"), dst = $("mobileHomeOverview");
-  if (dst && src) {
-    dst.innerHTML = src.innerHTML;
-    updateAndroidBatteryHint();
-  }
-}
-
-function mobilePrepareStarted() {
-  if (S.taskRunning) return true;
-  const p = selectedProjectProgress();
-  return !!(p && p.done > 0);
-}
-
-function updateMobilePrepareButton() {
-  const btn = $("mobileStartTranslate");
-  if (!btn) return;
-  const started = mobilePrepareStarted();
-  btn.textContent = started ? "下一步" : "开始翻译";
-  btn.classList.toggle("primary", !started);
-  btn.classList.toggle("ghost", started);
-}
-
-function mobileWorkNav() {
-  const current = S.mobileScreen || "home";
-  const otherView = ["templates", "web", "connect"].includes(current);
-  if (otherView && S.mobileLastTaskScreen && S.bookId) {
-    mobileGo(S.mobileLastTaskScreen);
-  } else {
-    mobileGo("projects");
-  }
-}
-
-function mobileGo(screen) {
-  if (!isMobileLayout()) return;
-  const grid = document.querySelector(".readgrid");
-  if (grid && grid.classList.contains("expanded") && screen !== "read") {
-    const close = $("btnMobilePreviewClose");
-    if (close) close.click();
-  }
-  const body = document.body;
-  body.classList.add("mobile-app");
-  ["mobile-home", "mobile-projects", "mobile-task", "mobile-view-templates",
-   "mobile-view-web", "mobile-view-pdfocr", "mobile-view-connect"].forEach((c) => body.classList.remove(c));
-  if ($("mobileHome")) $("mobileHome").hidden = true;
-  if ($("mobileProjects")) $("mobileProjects").hidden = true;
-  ["viewWork", "viewTemplates", "viewWeb", "viewPdfOcr", "viewConnect"].forEach((id) => {
-    const el = $(id); if (el) el.hidden = true;
-  });
-  mobileCloseSidebar();
-  S.mobileScreen = screen;
-  if (screen === "home") {
-    body.classList.add("mobile-home");
-    if ($("workspace")) $("workspace").hidden = true;
-    if ($("mobileHome")) $("mobileHome").hidden = false;
-    mobileHomeOverview(); updateMobileHomeStatus();
-  } else if (screen === "projects") {
-    body.classList.add("mobile-projects");
-    if ($("workspace")) $("workspace").hidden = true;
-    if ($("mobileProjects")) $("mobileProjects").hidden = false;
-    renderMobileProjects();
-  } else if (screen === "templates" || screen === "web" || screen === "pdfocr" || screen === "connect") {
-    body.classList.add("mobile-view-" + screen);
-    showView(screen);
-    if (screen === "connect") loadConnection();
-  } else {
-    body.classList.add("mobile-task");
-    S.mobileLastTaskScreen = screen;
-    showView("work");
-    if ($("workspace")) $("workspace").hidden = false;
-    if (screen === "prepare") {
-      switchTab("settings"); switchPrep(S.prep || "requirements");
-      updateMobilePrepareButton();
-    }
-    else if (screen === "read") { switchTab("read"); }
-    else if (screen === "images") { switchTab("images"); }
-    else if (screen === "terms") { switchTab("terms"); }
-    else if (screen === "export") {
-      switchTab("export");
-      if ($("exportName") && !$("exportName").value.trim()) {
-        $("exportName").value = S.translatedTitle ||
-          (($("bookTitle") || {}).textContent || "") + "（中译）";
-      }
-    }
-  }
-  mobileActiveNav(screen);
-  const shown = screen === "home" ? $("mobileHome") : screen === "projects" ? $("mobileProjects") :
-    (screen === "templates" ? $("viewTemplates") : screen === "web" ? $("viewWeb") :
-     screen === "pdfocr" ? $("viewPdfOcr") : screen === "connect" ? $("viewConnect") : $("workspace"));
-  if (shown) {
-    shown.classList.remove("mobile-enter");
-    void shown.offsetWidth;
-    shown.classList.add("mobile-enter");
-  }
-}
-
-function mobileProjectCard(p) {
-  const chars = Number(p.characters) || 0;
-  const done = Number(p.characters_done) || 0;
-  let pct = chars > 0 ? Math.round(done / chars * 100) : 0;
-  if (done > 0 && pct === 0) pct = 1;
-  pct = Math.max(0, Math.min(100, pct));
-  const title = String(p.title || "未命名项目");
-  const cover = title.trim().slice(0, 1) || "书";
-  return "<div class='proj-swipe' data-id='" + esc(p.book_id) + "'>" +
-    "<div class='proj' data-id='" + esc(p.book_id) + "'>" +
-    "<div class='mobile-proj-cover'>" + esc(cover) + "</div>" +
-    "<div class='mobile-proj-main'>" +
-    "<div class='projtitle'>" + esc(title) + "</div>" +
-    "<div class='mobile-proj-meta'><span class='mobile-proj-format'>" +
-    esc(p.format_label || "EPUB") + "</span><span class='sub'>" +
-    p.note_links + " 注释链接</span></div>" +
-    "<div class='mobile-proj-progress'><i style='width:" + pct + "%'></i></div>" +
-    "<div class='mobile-proj-sub'><span>已译 " + fmtCharCount(done) + "</span><span>" +
-    pct + "%</span></div></div></div>" +
-    "<button class='projdel-swipe' data-del='" + esc(p.book_id) +
-    "' type='button'>删除</button></div>";
-}
-
-function renderMobileProjects() {
-  const box = $("mobileProjectList");
-  if (!box) return;
-  const list = S.projects || [];
-  const count = $("mobileProjectCount");
-  if (count) count.textContent = list.length ? "共 " + list.length + " 个项目 · 所有数据保存在本机" :
-    "所有数据保存在本机";
-  box.innerHTML = list.length ? list.map(mobileProjectCard).join("") :
-    "<div class='mobile-empty'><div class='empty-art'>书</div><b>还没有本地项目</b>" +
-    "<span>点击下方「导入文件」，从手机选择 EPUB、DOCX、HTML、TXT 或 Markdown 开始。</span></div>";
-  box.querySelectorAll(".proj").forEach((el) => el.addEventListener("click", async () => {
-    const wrap = el.closest(".proj-swipe");
-    if (Date.now() < (S.suppressProjectClick || 0)) return;
-    if (wrap && wrap.classList.contains("open")) { closeProjectSwipes(); return; }
-    const id = el.dataset.id;
-    if (!id || S.openingBookId) return;
-    S.openingBookId = id;
-    el.classList.add("is-opening");
-    const mainCol = el.querySelector(".mobile-proj-main");
-    let badge = el.querySelector(".mobile-proj-opening");
-    if (!badge && mainCol) {
-      badge = document.createElement("div");
-      badge.className = "mobile-proj-opening";
-      badge.innerHTML = "<span class='et-spin' aria-hidden='true'></span><span>正在进入项目…</span>";
-      mainCol.appendChild(badge);
-    }
-    try {
-      await selectBook(id);
-      mobileGo(S.autoOpenedRead ? "read" : "prepare");
-    } catch (e) {
-      alert("打开项目失败：" + (e.message || e));
-    } finally {
-      S.openingBookId = "";
-      el.classList.remove("is-opening");
-      if (badge) badge.remove();
-    }
-  }));
-  box.querySelectorAll(".projdel-swipe").forEach((el) => el.addEventListener("click", (event) => {
-    event.stopPropagation();
-    const card = el.closest(".proj-swipe");
-    const title = card ? (card.querySelector(".projtitle") || {}).textContent || "" : "";
-    closeProjectSwipes();
-    deleteProject(el.dataset.del, title);
-  }));
-  bindProjectSwipe();
-  updateMobileHomeStatus();
-}
-
-function updateMobileHomeStatus() {
-  const model = S.llmModel || (S.conn && S.conn.model) || "";
-  const provider = S.llmProviderLabel || "";
-  const modelChip = $("mobileHomeModelChip");
-  const projectChip = $("mobileHomeProjectChip");
-  const sideModel = $("mobileSideModel");
-  if (modelChip) modelChip.textContent = model ? "已接入模型：" + model : "已接入模型：未配置";
-  if (projectChip) projectChip.textContent = (S.projects || []).length + " 个项目";
-  if (sideModel) sideModel.textContent = model ? "已接入模型：" + model : "已接入模型：未配置";
-}
-
-function mobileImportFile(file) {
-  if (!file) return;
-  const isPdf = /\.pdf$/i.test(file.name || "");
-  const btn = $("mobileImportBtn");
-  if (btn) { btn.disabled = true; btn.textContent = isPdf ? "正在上传 PDF…" : "正在导入…"; }
-  const fd = new FormData(); fd.append("file", file);
-  api("/api/upload", { method: "POST", body: fd })
-    .then(async (r) => {
-      if (isPdf && typeof ETShowIncomingFileModal === "function") {
-        ETShowIncomingFileModal(r.path, file.name, true);
-        return;
-      }
-      await post("/api/import", { path: r.path });
-      await loadProjects();
-      mobileGo("projects");
-    })
-    .catch((e) => alert("导入失败：" + e.message))
-    .finally(() => {
-      if (btn) { btn.disabled = false; btn.textContent = "＋ 导入文件"; }
-      if ($("importFile")) $("importFile").value = "";
-    });
-}
-
-function ETShowIncomingFileModal(filePath, displayName, isPdf) {
-  const modal = $("appIncomingModal");
-  if (!modal) return;
-  const cleanName = String(displayName || filePath || "文件").replace(/^\d+_/, "");
-  const dot = cleanName.lastIndexOf(".");
-  const ext = dot > 0 ? cleanName.slice(dot + 1).toUpperCase() : (isPdf ? "PDF" : "FILE");
-  const titleNoExt = dot > 0 ? cleanName.slice(0, dot) : cleanName;
-  if ($("incomingModalBadge")) $("incomingModalBadge").textContent = ext.slice(0, 6);
-  if ($("incomingModalName")) $("incomingModalName").textContent = cleanName;
-  if ($("incomingModalDesc")) {
-    $("incomingModalDesc").textContent = isPdf
-      ? "检测到 PDF 文件，请选择处理方式："
-      : "是否将该电子书导入本地项目并开始准备？";
-  }
-  const btnOcr = $("incomingBtnPdfOcr");
-  const btnProj = $("incomingBtnProject");
-  const btnCancel = $("incomingBtnCancel");
-  const projTitle = btnProj ? btnProj.querySelector(".incoming-btn-title") : null;
-  if (btnOcr) {
-    btnOcr.hidden = !isPdf;
-    btnOcr.disabled = false;
-  }
-  if (btnProj) {
-    btnProj.disabled = false;
-    btnProj.classList.toggle("primary", !isPdf);
-    if (projTitle) projTitle.textContent = "直接进入本地项目";
-  }
-  const close = () => { modal.hidden = true; };
-  modal.onclick = (e) => { if (e.target === modal && !btnProj.disabled) close(); };
-  if (btnCancel) btnCancel.onclick = close;
-  if (btnOcr) {
-    btnOcr.onclick = () => {
-      close();
-      if (isMobileLayout() && typeof mobileGo === "function") mobileGo("pdfocr");
-      else if (typeof showView === "function") showView("pdfocr");
-      if ($("ocrPdfPath")) $("ocrPdfPath").value = filePath || "";
-      if ($("ocrTitle")) $("ocrTitle").value = titleNoExt;
-      if (typeof estimatePdfOcr === "function") estimatePdfOcr();
-    };
-  }
-  if (btnProj) {
-    btnProj.onclick = async () => {
-      if (btnProj.disabled) return;
-      btnProj.disabled = true;
-      if (btnOcr) btnOcr.disabled = true;
-      if (btnCancel) btnCancel.disabled = true;
-      if (projTitle) projTitle.innerHTML = "<span class='et-spin' style='vertical-align:-2px;margin-right:6px'></span>正在导入本地项目…";
-      try {
-        const r = await post("/api/import", { path: filePath });
-        await loadProjects();
-        await selectBook(r.book_id);
-        close();
-        if (isMobileLayout() && typeof mobileGo === "function") {
-          mobileGo(S.autoOpenedRead ? "read" : "prepare");
-        } else if (typeof showView === "function") {
-          showView("work");
-        }
-      } catch (e) {
-        alert("导入失败：" + (e.message || e));
-      } finally {
-        btnProj.disabled = false;
-        if (btnOcr) btnOcr.disabled = false;
-        if (btnCancel) btnCancel.disabled = false;
-        if (projTitle) projTitle.textContent = "直接进入本地项目";
-      }
-    };
-  }
-  modal.hidden = false;
-}
-window.ETShowIncomingFileModal = ETShowIncomingFileModal;
-
-function setupMobileApp() {
-  if (!isMobileLayout()) return;
-  document.body.classList.add("mobile-app");
-  if (window.AndroidBack || window.AndroidShare) {
-    document.body.classList.add("android-app");
-    // Smaller first page keeps the Android WebView responsive when a project
-    // opens; the reader loads more as the user scrolls/pages.
-    if (S.limit > 24) S.limit = 24;
-  }
-  const ham = $("mobileHamburger");
-  if (ham) ham.onclick = mobileOpenSidebar;
-  if ($("mobileSidebarBackdrop")) $("mobileSidebarBackdrop").onclick = mobileCloseSidebar;
-  document.querySelectorAll(".mobile-nav").forEach((b) => b.onclick = () => {
-    const key = b.dataset.mobileNav;
-    if (key === "work") mobileWorkNav();
-    else mobileGo(key);
-  });
-  if ($("mobileImportBtn")) $("mobileImportBtn").onclick = () => $("importFile").click();
-  if ($("mobileHomeStart")) $("mobileHomeStart").onclick = () => mobileGo("projects");
-  if ($("mobileHomeConnect")) $("mobileHomeConnect").onclick = () => mobileGo("connect");
-  if ($("mobileProjectRefresh")) $("mobileProjectRefresh").onclick = () => loadProjects();
-  if ($("importFile")) $("importFile").addEventListener("change", (e) => {
-    if (document.body.classList.contains("mobile-app"))
-      mobileImportFile(e.target.files && e.target.files[0]);
-  });
-  const readActions = $("mobileReadActions"), readProgress = $("readProgress");
-  if (readActions && readProgress && readProgress.parentNode)
-    readProgress.parentNode.insertBefore(readActions, readProgress.nextSibling);
-  // Android: the destructive cancel action belongs below pause/continue,
-  // not in the desktop-style actions row above the resume block.
-  if (readProgress) {
-    const cancelAll = $("btnCancelAll");
-    const foot = readProgress.querySelector(".read-progress-foot");
-    if (cancelAll && foot && !cancelAll.closest(".read-progress-cancel-mobile")) {
-      const row = document.createElement("div");
-      row.className = "read-progress-cancel-mobile";
-      foot.parentNode.insertBefore(row, foot.nextSibling);
-      row.appendChild(cancelAll);
-    }
-  }
-  if ($("btnMobileResiduePrev")) $("btnMobileResiduePrev").onclick = () => jumpResidue(-1);
-  if ($("btnMobileResidueNext")) $("btnMobileResidueNext").onclick = () => jumpResidue(1);
-  if ($("mobilePrepareBack")) $("mobilePrepareBack").onclick = () => mobileGo("projects");
-  if ($("mobileStartTranslate")) $("mobileStartTranslate").onclick = () => {
-    if (mobilePrepareStarted()) mobileGo("read");
-    else startTranslate(true);
-  };
-  if ($("mobileBackPrepare")) $("mobileBackPrepare").onclick = () => mobileGo("prepare");
-  if ($("mobileGoExport")) $("mobileGoExport").onclick = () => mobileGo("export");
-  if ($("mobileReadPreview")) $("mobileReadPreview").onclick = () => $("btnExpandPreview").click();
-  if ($("mobileReadImages")) $("mobileReadImages").onclick = () => mobileGo("images");
-  if ($("mobileReadTerms")) $("mobileReadTerms").onclick = () => mobileGo("terms");
-  if ($("mobileImagesBack")) $("mobileImagesBack").onclick = () => mobileGo("read");
-  if ($("mobileTermsBack")) $("mobileTermsBack").onclick = () => mobileGo("read");
-  if ($("mobileExportBack")) $("mobileExportBack").onclick = () => mobileGo("read");
-  if ($("mobileEndTranslate")) $("mobileEndTranslate").onclick = () => {
-    S.mobileLastTaskScreen = "";
-    mobileGo("home");
-  };
-  if ($("mobileExportRun")) $("mobileExportRun").onclick = () => $("btnExport").click();
-  if ($("mobileShare")) $("mobileShare").onclick = () => {
-    const link = $("downloadLink");
-    if (!link || link.hidden || !link.href) {
-      alert("请先导出，再分享文件。");
-      return;
-    }
-    if (window.AndroidShare && AndroidShare.shareFile) {
-      const base = ($("exportName").value.trim() || (S.translatedTitle || "translation")).trim();
-      const ext = S.exportExt || ".epub";
-      AndroidShare.shareFile(link.href, /\./.test(base) ? base : base + ext);
-    } else {
-      alert("当前环境不支持系统分享。");
-    }
-  };
-  // Preparation pane swipe.
-  const panes = document.querySelector(".prep-panes");
-  if (panes) {
-    let sx = 0, sy = 0, active = false;
-    panes.addEventListener("touchstart", (e) => {
-      if (e.touches.length !== 1) { active = false; return; }
-      sx = e.touches[0].clientX; sy = e.touches[0].clientY; active = true;
-    }, { passive: true });
-    panes.addEventListener("touchend", (e) => {
-      if (!active) return;
-      active = false;
-      const t = e.changedTouches[0]; if (!t) return;
-      const dx = t.clientX - sx, dy = t.clientY - sy;
-      if (Math.abs(dx) < 55 || Math.abs(dx) < Math.abs(dy) * 1.3) return;
-      const order = ["requirements", "template", "trial"];
-      const i = Math.max(0, order.indexOf(S.prep || "requirements"));
-      const next = Math.max(0, Math.min(2, i + (dx < 0 ? 1 : -1)));
-      if (next === i) return;
-      panes.classList.remove("prep-slide-left", "prep-slide-right");
-      panes.classList.add(dx < 0 ? "prep-slide-left" : "prep-slide-right");
-      switchPrep(order[next]);
-      setTimeout(() => panes.classList.remove("prep-slide-left", "prep-slide-right"), 260);
-    }, { passive: true });
-  }
-  // Terms tab swipe.
-  const terms = $("tab-terms");
-  if (terms) {
-    let sx = 0, sy = 0, active = false;
-    terms.addEventListener("touchstart", (e) => {
-      if (e.touches.length !== 1 || (e.target.closest && e.target.closest(".termtable,.terms-toolbar,input,textarea,select,button"))) {
-        active = false; return;
-      }
-      sx = e.touches[0].clientX; sy = e.touches[0].clientY; active = true;
-    }, { passive: true });
-    terms.addEventListener("touchend", (e) => {
-      if (!active) return;
-      active = false;
-      const t = e.changedTouches[0]; if (!t) return;
-      const dx = t.clientX - sx, dy = t.clientY - sy;
-      if (Math.abs(dx) < 55 || Math.abs(dx) < Math.abs(dy) * 1.3) return;
-      switchTermsPage(dx < 0 ? "names" : "terms");
-    }, { passive: true });
-  }
-}
-
-function initializeMobileHome() {
-  if (!isMobileLayout()) return;
-  setupMobileApp();
-  mobileGo("home");
-}
-
 applyMobileCapabilities();
 window.addEventListener("resize", applyMobileCapabilities);
-const bootTasks = [loadStatus(), loadProjects(), loadConnection()];
+const bootTasks = [loadStatus(), loadProjects(), loadConnection(), loadTemplates(true)];
 bind();
-if (isMobileLayout()) initializeMobileHome();
 switchPrep(S.prep); switchTermsPage(S.termsPage);
 decorateUI(); compactHints(); groupTemplateAdvanced(); syncWorkConn();
 setupLearnDrop(); restoreLearnStaging();
@@ -7088,6 +6960,664 @@ function aiReviewUrl() {
   return "/api/books/" + encodeURIComponent(S.bookId) + "/ai-review";
 }
 
+/* ---------------- AI review pending queue (§3) ---------------- */
+
+function aiPendingUrl() {
+  return aiReviewUrl() + "/pending";
+}
+
+function aiPendingStorageKey() {
+  return "et_ai_pending_" + (S.bookId || "");
+}
+
+function aiDraftKey(issueId) {
+  return "et_ai_draft_" + (S.bookId || "") + "_" + (issueId || "");
+}
+
+function aiReadLocalQueue() {
+  try {
+    const raw = window.localStorage.getItem(aiPendingStorageKey());
+    if (!raw) return [];
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? list.filter((x) => x && x.issue_id) : [];
+  } catch (e) { return []; }
+}
+
+function aiSaveLocalQueue() {
+  try {
+    window.localStorage.setItem(aiPendingStorageKey(), JSON.stringify(AI_PENDING_QUEUE || []));
+  } catch (e) { /* storage full or unavailable: backend still persists */ }
+}
+
+function aiQueuedEntry(issueId) {
+  return (AI_PENDING_QUEUE || []).find((x) => x && x.issue_id === issueId) || null;
+}
+
+function aiQueueDrop(issueId) {
+  AI_PENDING_QUEUE = (AI_PENDING_QUEUE || []).filter((x) => x && x.issue_id !== issueId);
+  aiSaveLocalQueue();
+}
+
+function aiQueuePush(entry) {
+  AI_PENDING_QUEUE = (AI_PENDING_QUEUE || []).filter(
+    (x) => x && x.issue_id !== entry.issue_id);
+  AI_PENDING_QUEUE.push(entry);
+  aiSaveLocalQueue();
+}
+
+function aiPersistQueueEntry(entry) {
+  if (!S.bookId) return Promise.resolve();
+  return post(aiPendingUrl(), {
+    issue_id: entry.issue_id,
+    text: entry.text || "",
+    mode: entry.mode || "adopt",
+  }).then((res) => {
+    if (res && Array.isArray(res.pending_queue)) {
+      // Keep any locally added entries that the backend has not seen yet.
+      const remote = res.pending_queue;
+      const local = (AI_PENDING_QUEUE || []).filter(
+        (x) => !remote.some((r) => r.issue_id === x.issue_id));
+      AI_PENDING_QUEUE = remote.concat(local);
+      aiSaveLocalQueue();
+      updateAiQueueBar();
+      updateAiQueuedCards();
+    }
+  }).catch((e) => {
+    if ($("aiQueueMsg")) $("aiQueueMsg").textContent = "入队已保存在本地，稍后自动同步：" + e.message;
+  });
+}
+
+function aiDeleteQueueEntry(issueId) {
+  if (!S.bookId) return Promise.resolve();
+  return api(aiPendingUrl() + "/" + encodeURIComponent(issueId), {method: "DELETE"})
+    .catch(() => { /* idempotent */ });
+}
+
+function aiClearQueueRemote() {
+  if (!S.bookId) return Promise.resolve();
+  return post(aiPendingUrl() + "/clear", {}).catch(() => { /* best effort */ });
+}
+
+function aiMaybeAutoFlush() {
+  if (AI_FLUSH_RUNNING) return;
+  if ((AI_PENDING_QUEUE || []).length >= AI_QUEUE_AUTO_THRESHOLD) {
+    flushAiPendingQueue({keepLatest: AI_QUEUE_KEEP_LATEST, auto: true});
+  }
+}
+
+function updateAiQueueBar() {
+  const bar = $("aiQueueBar");
+  if (!bar) return;
+  const n = (AI_PENDING_QUEUE || []).length;
+  bar.hidden = !n && !AI_FLUSH_RUNNING;
+  if ($("aiQueueCount")) $("aiQueueCount").textContent = "待应用 " + n + " 条";
+  const flushBtn = $("btnAiQueueFlush");
+  if (flushBtn) {
+    flushBtn.textContent = "立即应用全部 (" + n + ")";
+    flushBtn.disabled = AI_FLUSH_RUNNING || !n;
+  }
+  const clearBtn = $("btnAiQueueClear");
+  if (clearBtn) clearBtn.disabled = AI_FLUSH_RUNNING || !n;
+  const spinner = $("aiQueueSpinner");
+  if (spinner) spinner.hidden = !AI_FLUSH_RUNNING;
+  const hint = $("aiQueueHint");
+  if (hint) {
+    hint.textContent = AI_FLUSH_RUNNING
+      ? "正在应用…最新 " + AI_QUEUE_KEEP_LATEST + " 条保留，可继续点击撤销"
+      : "点「采纳建议」即入队；满 " + AI_QUEUE_AUTO_THRESHOLD + " 条自动应用最早的 " +
+        (AI_QUEUE_AUTO_THRESHOLD - AI_QUEUE_KEEP_LATEST) + " 条，保留最新 " +
+        AI_QUEUE_KEEP_LATEST + " 条可撤销";
+  }
+}
+
+function updateAiQueuedCards() {
+  const box = $("aiReviewIssues");
+  if (!box) return;
+  const issues = (AI_REVIEW_DATA && AI_REVIEW_DATA.issues) || [];
+  box.querySelectorAll(".ai-review-issue").forEach((card) => {
+    const btn = card.querySelector(".ai-adopt");
+    if (!btn) return;
+    const index = Number(btn.dataset.i);
+    const issue = issues[index];
+    if (!issue) return;
+    const entry = aiQueuedEntry(issue.id);
+    card.classList.toggle("ai-issue-queued", !!entry);
+    const tag = card.querySelector(".ai-issue-queued-tag");
+    if (entry) {
+      const flushing = AI_FLUSHING_IDS.has(issue.id);
+      if (tag) {
+        tag.textContent = flushing
+          ? (entry.mode === "manual" ? "正在应用…" : "正在采纳…")
+          : (entry.mode === "manual" ? "已入队（人工修改）· 再次点击可撤销" : "已入队 · 再次点击可撤销");
+      }
+      btn.textContent = entry.mode === "manual" ? "撤销修改" : "撤销采纳";
+      btn.disabled = flushing;
+      btn.classList.toggle("ai-flushing", flushing);
+    } else {
+      if (tag) tag.textContent = "";
+      btn.textContent = "采纳建议";
+      btn.disabled = false;
+      btn.classList.remove("ai-flushing");
+    }
+  });
+}
+
+function aiMergeQueue(data) {
+  const issues = (data && data.issues) || [];
+  const valid = new Set(issues.filter((x) => !x.resolved).map((x) => x.id));
+  const seen = new Set();
+  const merged = [];
+  const push = (entry) => {
+    if (!entry || !entry.issue_id || !valid.has(entry.issue_id)) return;
+    if (seen.has(entry.issue_id)) return;
+    seen.add(entry.issue_id);
+    merged.push({
+      issue_id: entry.issue_id,
+      text: String(entry.text || ""),
+      mode: entry.mode === "manual" ? "manual" : "adopt",
+      queued_at: entry.queued_at || new Date().toISOString(),
+    });
+  };
+  (Array.isArray(data && data.pending_queue) ? data.pending_queue : []).forEach(push);
+  const local = aiReadLocalQueue();
+  const unsynced = [];
+  local.forEach((entry) => {
+    const before = merged.length;
+    push(entry);
+    const remoteHas = Array.isArray(data && data.pending_queue) &&
+      data.pending_queue.some((r) => r && r.issue_id === entry.issue_id);
+    if (merged.length > before && !remoteHas) unsynced.push(merged[merged.length - 1]);
+  });
+  AI_PENDING_QUEUE = merged;
+  aiSaveLocalQueue();
+  unsynced.forEach((entry) => aiPersistQueueEntry(entry));
+  return merged;
+}
+
+function aiSyncUnitsIntoDom(updatedUnits) {
+  (updatedUnits || []).forEach((u) => {
+    if (!u || !u.unit_id) return;
+    if (S.liveSeen) S.liveSeen[u.unit_id] = u.translation || "";
+    const node = document.querySelector("#units [data-id='" + cssEscape(u.unit_id) + "']");
+    if (!node) return;
+    const body = node.querySelector("[data-role='body']") || node.querySelector(".zh");
+    if (body) body.innerHTML = mdInline(u.translation || "（未翻译）");
+    const ta = node.querySelector("textarea");
+    if (ta && document.activeElement !== ta) ta.value = u.translation || "";
+  });
+  (AI_REVIEW_DATA.issues || []).forEach((issue) => {
+    const hit = (updatedUnits || []).find((u) => u && u.unit_id === issue.unit_id);
+    if (hit) issue.translation = hit.translation;
+  });
+}
+
+function cssEscape(value) {
+  if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(value);
+  return String(value).replace(/['"\\]/g, "\\$&");
+}
+
+async function flushAiPendingQueue(opts) {
+  opts = opts || {};
+  const keepLatest = Number(opts.keepLatest || 0);
+  const auto = !!opts.auto;
+  const queue = AI_PENDING_QUEUE || [];
+  const flushCount = keepLatest > 0
+    ? Math.max(0, queue.length - keepLatest) : queue.length;
+  if (flushCount <= 0 || AI_FLUSH_RUNNING) return;
+  const batch = queue.slice(0, flushCount);
+  if (!batch.length || !S.bookId) return;
+  AI_FLUSH_RUNNING = true;
+  batch.forEach((x) => AI_FLUSHING_IDS.add(x.issue_id));
+  const msg = $("aiQueueMsg");
+  if (msg) msg.textContent = (auto ? "自动" : "") + "正在生成并应用 " + batch.length + " 条…";
+  updateAiQueueBar();
+  batch.forEach((x) => updateAiIssueCard(x.issue_id));
+  let res = null;
+  let failed = [];
+  try {
+    res = await post(aiReviewUrl() + "/apply-batch", {
+      items: batch, generate_missing: true, snapshot: true, strict_safety: false,
+    });
+    failed = (res && res.failed) || [];
+  } catch (e) {
+    failed = [{error: e.message}];
+  }
+  const appliedIds = (res && res.applied_ids) || [];
+  AI_PENDING_QUEUE = (AI_PENDING_QUEUE || []).filter(
+    (x) => !appliedIds.includes(x.issue_id));
+  aiSaveLocalQueue();
+  const issues = (AI_REVIEW_DATA && AI_REVIEW_DATA.issues) || [];
+  appliedIds.forEach((id) => {
+    const issue = issues.find((x) => x.id === id);
+    if (issue) {
+      issue.resolved = true;
+      issue.resolved_by = issue.resolved_by || "adopt";
+      const entry = batch.find((b) => b.issue_id === id);
+      if (entry && entry.text) issue.replacement = entry.text;
+    }
+  });
+  if (res && res.updated_units) aiSyncUnitsIntoDom(res.updated_units);
+  AI_FLUSH_RUNNING = false;
+  AI_FLUSHING_IDS.clear();
+  if (failed.length) {
+    const text = "部分应用失败（" + failed.length + " 条，仍在队列中，可重试或人工修改）：" +
+      failed.slice(0, 3).map((f) => (f.issue_id ? f.issue_id + "：" : "") + (f.error || ""))
+        .join("；");
+    if (msg) msg.textContent = text;
+    if ($("aiReviewMeta")) $("aiReviewMeta").textContent = text;
+  } else if (msg) {
+    msg.textContent = "已应用 " + appliedIds.length + " 条";
+  }
+  const box = $("aiReviewIssues");
+  const scrollTop = box ? box.scrollTop : 0;
+  if (appliedIds.length) {
+    AI_RESOLVED_COUNT += appliedIds.length;
+    renderAiReview(AI_REVIEW_DATA);
+  } else {
+    batch.forEach((x) => updateAiIssueCard(x.issue_id));
+  }
+  if (box) box.scrollTop = scrollTop;
+  updateAiQueueBar();
+  if (!failed.length && (AI_PENDING_QUEUE || []).length >= AI_QUEUE_AUTO_THRESHOLD) {
+    setTimeout(() => flushAiPendingQueue({keepLatest: AI_QUEUE_KEEP_LATEST, auto: true}), 60);
+  }
+}
+
+async function clearAiPendingQueue() {
+  if (AI_FLUSH_RUNNING) return;
+  AI_PENDING_QUEUE = [];
+  aiSaveLocalQueue();
+  updateAiQueueBar();
+  updateAiQueuedCards();
+  await aiClearQueueRemote();
+}
+
+function aiUnitBoxValue(id, text) {
+  const el = $(id);
+  if (!el) return;
+  if ("value" in el) el.value = text || "";
+  else el.textContent = text || "";
+  aiAutoSizeBox(el);
+}
+
+function aiAutoSizeBox(el) {
+  if (!el || !el.style) return;
+  el.style.height = "auto";
+  const max = Math.max(120, Math.round(window.innerHeight * 0.32));
+  el.style.height = Math.min(el.scrollHeight + 2, max) + "px";
+}
+
+function aiSetPageInert(on) {
+  const overlay = $("aiUnitOverlay");
+  if (!overlay || !overlay.parentElement) return;
+  Array.from(overlay.parentElement.children).forEach((node) => {
+    if (node === overlay || node.tagName === "SCRIPT" || node.tagName === "STYLE") return;
+    if (on) {
+      if (!node.hasAttribute("data-ai-inert")) {
+        node.setAttribute("data-ai-inert", "1");
+        try { node.inert = true; } catch (e) { /* unsupported */ }
+      }
+    } else if (node.hasAttribute("data-ai-inert")) {
+      node.removeAttribute("data-ai-inert");
+      try { node.inert = false; } catch (e) { /* unsupported */ }
+    }
+  });
+}
+
+function copyAiUnitBox(boxId, buttonId) {
+  const box = $(boxId);
+  const button = $(buttonId);
+  if (!box || !button) return;
+  const text = "value" in box ? box.value : box.textContent;
+  const done = () => {
+    const old = button.textContent;
+    button.textContent = "已复制";
+    setTimeout(() => { button.textContent = old || "复制"; }, 1200);
+  };
+  const fallback = () => {
+    try {
+      const wasReadOnly = box.readOnly;
+      box.readOnly = false;
+      box.focus();
+      box.select();
+      const ok = document.execCommand("copy");
+      box.readOnly = wasReadOnly;
+      if (ok) done();
+    } catch (e) { /* ignore */ }
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text || "").then(done, fallback);
+  } else {
+    fallback();
+  }
+}
+
+const AI_REVIEW_PAGE_LIMIT = 40;
+let AI_RESOLVED_COUNT = 0;
+let AI_RESOLVED_LOADED = 0;
+let AI_RESOLVED_LOADING = false;
+let AI_UNRESOLVED_SHOWN = AI_REVIEW_PAGE_LIMIT;
+let AI_GROUPS_CACHE = null;
+
+function aiResolvedUrl(offset, limit) {
+  return aiReviewUrl() + "/resolved?offset=" + offset + "&limit=" + limit;
+}
+
+function isAiAutoAcceptable(x) {
+  if (!x) return false;
+  if (x.auto_acceptable === true) return true;
+  if (x.auto_acceptable === false) return false;
+  return !!x.reliable;
+}
+
+function aiResolvedLabel(x) {
+  const by = String((x && x.resolved_by) || "");
+  if (by === "dismiss") return "（已忽略）";
+  if (by === "noop") return "（无需改动）";
+  if (by === "adopt") return "（采纳 AI 建议）";
+  return "（人工修改）";
+}
+
+async function dismissAiIssue(issueId) {
+  if (!S.bookId || !issueId) return;
+  const card = $("aiReviewIssues")
+    ? $("aiReviewIssues").querySelector(".ai-review-issue[data-issue-id='" + cssEscape(issueId) + "']")
+    : null;
+  if (card) card.classList.add("ai-issue-queued");
+  try {
+    const res = await post(aiReviewUrl() + "/dismiss", {issue_ids: [issueId]});
+    (AI_REVIEW_DATA.issues || []).forEach((x) => {
+      if (x.id === issueId) { x.resolved = true; x.resolved_by = "dismiss"; }
+    });
+    if (res && res.resolved_count != null) AI_RESOLVED_COUNT = Number(res.resolved_count) || AI_RESOLVED_COUNT;
+    if (res && res.pending_queue != null) AI_PENDING_QUEUE = res.pending_queue;
+    AI_GROUPS_CACHE = null;
+    if (card && card.parentElement) card.parentElement.removeChild(card);
+    const countEl = $("aiReviewCount");
+    if (countEl) {
+      const unresolved = (AI_REVIEW_DATA.issues || []).filter((x) => !x.resolved).length;
+      countEl.textContent = "未处理 " + unresolved + " 条" +
+        (AI_RESOLVED_COUNT ? " · 已处理 " + AI_RESOLVED_COUNT + " 条" : "");
+    }
+    updateAiAdoptAllButton();
+    applyAiReviewFilter();
+  } catch (e) {
+    if (card) card.classList.remove("ai-issue-queued");
+    alert("忽略失败：" + e.message);
+  }
+}
+
+async function dismissAiGroup(issueIds) {
+  if (!S.bookId || !issueIds || !issueIds.length) return;
+  try {
+    const res = await post(aiReviewUrl() + "/dismiss", {issue_ids: issueIds});
+    const ids = new Set(issueIds);
+    (AI_REVIEW_DATA.issues || []).forEach((x) => {
+      if (ids.has(x.id)) { x.resolved = true; x.resolved_by = "dismiss"; }
+    });
+    if (res && res.resolved_count != null) AI_RESOLVED_COUNT = Number(res.resolved_count) || AI_RESOLVED_COUNT;
+    if (res && res.pending_queue != null) AI_PENDING_QUEUE = res.pending_queue;
+    AI_GROUPS_CACHE = null;
+    renderAiGroups();
+  } catch (e) {
+    alert("整组忽略失败：" + e.message);
+  }
+}
+
+async function adoptAiGroup(group) {
+  if (!S.bookId || !group || !group.issue_ids || !group.issue_ids.length) return;
+  if (AI_BATCH_RUNNING) return;
+  const ids = group.issue_ids.slice();
+  const issues = AI_REVIEW_DATA.issues || [];
+  const items = ids.map((id) => {
+    const x = issues.find((it) => it.id === id) || {};
+    return {issue_id: id, text: x.replacement || "", mode: "adopt"};
+  });
+  const needGen = items.some((it) => !it.text);
+  AI_BATCH_RUNNING = true;
+  ids.forEach((id) => AI_FLUSHING_IDS.add(id));
+  try {
+    const res = await post(aiReviewUrl() + "/apply-batch",
+      {items: items, generate_missing: needGen, snapshot: true, strict_safety: false});
+    const appliedIds = (res && res.applied_ids) || [];
+    issues.forEach((x) => {
+      if (appliedIds.includes(x.id)) { x.resolved = true; x.resolved_by = x.resolved_by || "adopt"; }
+    });
+    if (res && res.updated_units) aiSyncUnitsIntoDom(res.updated_units);
+    if (res && res.resolved_count != null) AI_RESOLVED_COUNT = Number(res.resolved_count) || AI_RESOLVED_COUNT;
+    if (res && res.pending_queue != null) AI_PENDING_QUEUE = res.pending_queue;
+    const failed = (res && res.failed) || [];
+    if (failed.length) {
+      alert("整组采纳完成 " + appliedIds.length + "/" + ids.length + " 条；失败：\n" +
+        failed.slice(0, 5).map((f) => (f.issue_id ? f.issue_id + "：" : "") + (f.error || "")).join("\n"));
+    }
+  } catch (e) {
+    alert("整组采纳失败：" + e.message);
+  } finally {
+    AI_BATCH_RUNNING = false;
+    ids.forEach((id) => AI_FLUSHING_IDS.delete(id));
+    AI_GROUPS_CACHE = null;
+    renderAiGroups();
+  }
+}
+
+async function loadAiGroups() {
+  if (!S.bookId) return null;
+  if (AI_GROUPS_CACHE) return AI_GROUPS_CACHE;
+  try {
+    const data = await api(aiReviewUrl() + "/groups");
+    AI_GROUPS_CACHE = data || {groups: [], ungrouped_count: 0};
+  } catch (e) {
+    AI_GROUPS_CACHE = {groups: [], ungrouped_count: 0};
+  }
+  return AI_GROUPS_CACHE;
+}
+
+async function renderAiGroups() {
+  const box = $("aiReviewIssues");
+  if (!box) return;
+  box.innerHTML = "<div class='cap'>正在加载分组…</div>";
+  const data = await loadAiGroups();
+  const groups = (data && data.groups) || [];
+  if (!groups.length) {
+    box.innerHTML = "<div class='cap'>暂无重复词条/人名分组。</div>";
+    return;
+  }
+  const html = groups.map((g, i) => {
+    const label = esc(g.label || g.key || "未命名");
+    const count = Number(g.count || 0);
+    const high = Number(g.high_count || 0);
+    const sample = esc(g.sample_problem || "");
+    return "<div class='ai-group-card' data-group-i='" + i + "'>" +
+      "<div class='ai-group-head'><span>" + label + "</span>" +
+      "<span class='ai-group-count'>· 影响 " + count + " 处（高置信 " + high + " 条）</span></div>" +
+      (sample ? "<div class='ai-group-sample'>" + sample + "</div>" : "") +
+      "<div class='ai-group-actions'>" +
+      "<button class='mini ai-group-adopt' type='button' data-i='" + i + "'>整组采纳</button>" +
+      "<button class='mini ai-group-dismiss' type='button' data-i='" + i + "'>整组忽略</button>" +
+      "</div></div>";
+  }).join("");
+  box.innerHTML = html;
+  box.querySelectorAll(".ai-group-adopt").forEach((btn) => {
+    btn.onclick = () => adoptAiGroup(groups[Number(btn.dataset.i)]);
+  });
+  box.querySelectorAll(".ai-group-dismiss").forEach((btn) => {
+    btn.onclick = () => dismissAiGroup(groups[Number(btn.dataset.i)].issue_ids || []);
+  });
+}
+
+function updateAiAdoptAllButton() {
+  const button = $("btnAiAdoptAll");
+  if (!button) return;
+  const unresolved = (AI_REVIEW_DATA.issues || []).filter((x) => !x.resolved);
+  const autoList = unresolved.filter(isAiAutoAcceptable);
+  const n = autoList.length;
+  if (AI_BATCH_RUNNING) {
+    button.hidden = false;
+    button.disabled = true;
+    return;
+  }
+  button.hidden = n === 0;
+  button.disabled = n === 0;
+  button.textContent = "一键接受高置信（" + n + "）";
+}
+
+function aiIssueCardHtml(x, index) {
+  const sev = String(x.severity || "medium");
+  const typ = String(x.type || "other");
+  const confidence = String(x.confidence || "medium");
+  const confLabel = { high: "高可信", medium: "中可信", low: "低可信" }[confidence] || "待判断";
+  const typeLabel = {
+    logic: "逻辑", contradiction: "自相矛盾", reference: "指代",
+    negation: "否定/条件", term: "术语", typo: "文字", omission: "漏译",
+    other: "其他",
+  };
+  const sevLabel = { high: "高", medium: "中", low: "低" };
+  const quoteText = (x.type === "omission" &&
+      (String(x.quote || "").includes("尚未翻译") || String(x.quote || "").includes("无译文")))
+    ? (x.original || x.quote || "") : (x.quote || "");
+  return "<div class='ai-review-issue sev-" + esc(sev) +
+    (x.resolved ? " ai-review-issue-resolved" : "") +
+    "' data-issue-id='" + esc(x.id || "") + "' data-reliable='" + (x.reliable ? "1" : "0") + "'>" +
+    "<div class='ai-review-issue-head'><b>" + esc(typeLabel[typ] || typ) +
+    "</b><span class='tag2'>" + esc(sevLabel[sev] || sev) + "</span>" +
+    "<span class='tag2 conf-" + esc(confidence) + "'>" + esc(confLabel) + "</span>" +
+    (x.unit_id ? "<span class='cap'>" + esc(x.unit_id) + "</span>" : "") + "</div>" +
+    (!x.resolved && x.block_reason && confidence === "high"
+      ? "<span class='ai-block-reason'>留人工：" + esc(x.block_reason) + "</span>" : "") +
+    (quoteText ? "<div class='ai-review-quote'>" + esc(quoteText) + "</div>" : "") +
+    "<div>" + esc(x.problem || "") + "</div>" +
+    (x.suggestion ? "<div class='ai-review-suggest'>建议：" + esc(x.suggestion) + "</div>" : "") +
+    "<div class='ai-issue-queued-tag'></div>" +
+    "<div class='ai-review-actions'>" +
+    (x.resolved ? "" :
+      "<button class='mini ai-adopt' type='button' data-i='" + esc(index) + "'>采纳建议</button>" +
+      "<button class='mini ai-manual' type='button' data-i='" + esc(index) + "'>人工修改</button>" +
+      "<button class='mini ai-dismiss' type='button' data-id='" + esc(x.id || "") + "'>忽略</button>") +
+    "<button class='mini ai-unit' type='button' data-i='" + esc(index) + "'>显示原文段落</button>" +
+    "</div>" +
+    (x.resolved
+      ? "<div class='ai-review-resolved'>已处理" + aiResolvedLabel(x) + "</div>"
+      : "") +
+    "</div>";
+}
+
+function bindAiIssueButtons(scope) {
+  if (!scope) return;
+  scope.querySelectorAll(".ai-adopt").forEach((btn) => {
+    btn.onclick = () => adoptAiIssue(Number(btn.dataset.i));
+  });
+  scope.querySelectorAll(".ai-manual").forEach((btn) => {
+    btn.onclick = () => manualAiIssue(Number(btn.dataset.i));
+  });
+  scope.querySelectorAll(".ai-unit").forEach((btn) => {
+    btn.onclick = () => showAiUnit(Number(btn.dataset.i));
+  });
+  scope.querySelectorAll(".ai-dismiss").forEach((btn) => {
+    btn.onclick = () => dismissAiIssue(btn.dataset.id);
+  });
+}
+
+function updateAiIssueCard(issueId) {
+  const box = $("aiReviewIssues");
+  if (!box || !issueId) return;
+  const card = box.querySelector(".ai-review-issue[data-issue-id='" + cssEscape(issueId) + "']");
+  if (!card) return;
+  const btn = card.querySelector(".ai-adopt");
+  if (!btn) return;
+  const entry = aiQueuedEntry(issueId);
+  card.classList.toggle("ai-issue-queued", !!entry);
+  const tag = card.querySelector(".ai-issue-queued-tag");
+  if (entry) {
+    const flushing = AI_FLUSHING_IDS.has(issueId);
+    if (tag) {
+      tag.textContent = flushing
+        ? (entry.mode === "manual" ? "正在应用…" : "正在采纳…")
+        : (entry.mode === "manual" ? "已入队（人工修改）· 再次点击可撤销" : "已入队 · 再次点击可撤销");
+    }
+    btn.textContent = entry.mode === "manual" ? "撤销修改" : "撤销采纳";
+    btn.disabled = flushing;
+    btn.classList.toggle("ai-flushing", flushing);
+  } else {
+    if (tag) tag.textContent = "";
+    btn.textContent = "采纳建议";
+    btn.disabled = false;
+    btn.classList.remove("ai-flushing");
+  }
+}
+
+function renderAiUnresolvedPage() {
+  const box = $("aiReviewIssues");
+  if (!box) return;
+  const issues = (AI_REVIEW_DATA && AI_REVIEW_DATA.issues) || [];
+  const unresolved = issues.filter((x) => !x.resolved);
+  const shown = unresolved.slice(0, AI_UNRESOLVED_SHOWN);
+  const html = shown.map((x) => aiIssueCardHtml(x, issues.indexOf(x))).join("") ||
+    "<div class='cap'>没有未处理的审阅问题。</div>";
+  const more = unresolved.length > AI_UNRESOLVED_SHOWN
+    ? "<button class='mini ai-load-more' id='btnAiMoreUnresolved' type='button'>加载更多未处理建议（剩余 " +
+      (unresolved.length - AI_UNRESOLVED_SHOWN) + " 条）</button>"
+    : "";
+  box.innerHTML = html + more;
+  bindAiIssueButtons(box);
+  const moreBtn = $("btnAiMoreUnresolved");
+  if (moreBtn) moreBtn.onclick = () => {
+    AI_UNRESOLVED_SHOWN += AI_REVIEW_PAGE_LIMIT;
+    renderAiUnresolvedPage();
+    applyAiReviewFilter();
+    updateAiQueuedCards();
+  };
+  applyAiReviewFilter();
+  updateAiQueuedCards();
+}
+
+function renderAiResolvedArchive() {
+  const box = $("aiReviewIssues");
+  if (!box) return;
+  const n = AI_RESOLVED_COUNT;
+  if (!n) return;
+  const details = document.createElement("details");
+  details.className = "ai-resolved-archive";
+  details.id = "aiResolvedArchive";
+  details.innerHTML = "<summary>已处理 " + n + " 条（点击展开查看）</summary>" +
+    "<div class='ai-resolved-list' id='aiResolvedList'></div>" +
+    "<button class='mini ai-load-more' id='btnAiMoreResolved' type='button' hidden>加载更多已处理</button>";
+  box.appendChild(details);
+  details.addEventListener("toggle", () => {
+    if (details.open && !AI_RESOLVED_LOADED) loadAiResolvedPage();
+  });
+  const more = details.querySelector("#btnAiMoreResolved");
+  if (more) more.onclick = () => loadAiResolvedPage();
+}
+
+async function loadAiResolvedPage() {
+  if (AI_RESOLVED_LOADING || !S.bookId) return;
+  AI_RESOLVED_LOADING = true;
+  const list = $("aiResolvedList");
+  const more = $("btnAiMoreResolved");
+  if (more) { more.disabled = true; more.textContent = "加载中…"; }
+  try {
+    const data = await api(aiResolvedUrl(AI_RESOLVED_LOADED, AI_REVIEW_PAGE_LIMIT));
+    const items = (data && data.items) || [];
+    if (list) {
+      const frag = document.createElement("div");
+      frag.innerHTML = items.map((x) => aiIssueCardHtml(x, -1)).join("");
+      bindAiIssueButtons(frag);
+      Array.from(frag.children).forEach((c) => list.appendChild(c));
+    }
+    AI_RESOLVED_LOADED += items.length;
+    if (more) {
+      more.hidden = !(data && data.has_more);
+      more.disabled = false;
+      more.textContent = "加载更多已处理";
+    }
+  } catch (e) {
+    if (more) { more.disabled = false; more.textContent = "加载更多已处理"; }
+  } finally {
+    AI_RESOLVED_LOADING = false;
+  }
+}
+
 function renderAiReview(data) {
   const panel = $("aiReviewPanel");
   if (!panel) return;
@@ -7142,28 +7672,34 @@ function renderAiReview(data) {
   const box = $("aiReviewIssues");
   if (!box) return;
   AI_REVIEW_DATA = {issues: issues};
+  aiMergeQueue(data);
   const unresolved = issues.filter((x) => !x.resolved);
   const resolved = issues.filter((x) => x.resolved);
-  const reliable = unresolved.filter((x) => !!x.reliable);
-  const manualOnly = unresolved.filter((x) => !x.reliable);
+  AI_RESOLVED_COUNT = Number(data.resolved_count != null ? data.resolved_count : resolved.length) || 0;
+  AI_RESOLVED_LOADED = 0;
+  AI_UNRESOLVED_SHOWN = AI_REVIEW_PAGE_LIMIT;
+  const reliable = unresolved.filter(isAiAutoAcceptable);
+  const manualOnly = unresolved.filter((x) => !isAiAutoAcceptable(x));
   if ($("aiReviewCount")) {
     $("aiReviewCount").textContent = "未处理 " + unresolved.length + " 条" +
-      (resolved.length ? " · 已处理 " + resolved.length + " 条" : "");
+      (AI_RESOLVED_COUNT ? " · 已处理 " + AI_RESOLVED_COUNT + " 条" : "");
   }
   const allButton = $("btnAiAdoptAll");
   if (allButton) {
-    allButton.hidden = running || !unresolved.length;
-    allButton.disabled = AI_BATCH_RUNNING || !unresolved.length;
+    const autoN = reliable.length;
+    allButton.hidden = running || autoN === 0;
+    allButton.disabled = AI_BATCH_RUNNING || autoN === 0;
     allButton.textContent = AI_BATCH_RUNNING
-      ? "正在接受全部建议…"
-      : "一键接受全部（" + unresolved.length + "）";
+      ? "正在接受高置信建议…"
+      : "一键接受高置信（" + autoN + "）";
   }
   const filters = $("aiReviewFilters");
   if (filters) {
     filters.hidden = !issues.length;
     const defs = [
       ["manual", "需人工 " + manualOnly.length],
-      ["auto", "可自动 " + reliable.length],
+      ["auto", "高置信可自动 " + reliable.length],
+      ["groups", "按词条分组 " + (AI_GROUPS_CACHE && AI_GROUPS_CACHE.groups ? AI_GROUPS_CACHE.groups.length : 0)],
       ["all", "全部 " + unresolved.length],
     ];
     filters.querySelectorAll("[data-review-filter]").forEach((btn) => {
@@ -7173,76 +7709,28 @@ function renderAiReview(data) {
       btn.classList.toggle("active", key === AI_REVIEW_FILTER);
       btn.onclick = () => {
         AI_REVIEW_FILTER = key;
-        applyAiReviewFilter();
+        if (key === "groups") {
+          renderAiGroups();
+        } else {
+          renderAiUnresolvedPage();
+        }
         filters.querySelectorAll("[data-review-filter]").forEach((b) =>
           b.classList.toggle("active", b.dataset.reviewFilter === key));
       };
     });
   }
-  if (!issues.length) {
+  if (!issues.length && !AI_RESOLVED_COUNT) {
     box.innerHTML = state === "done"
       ? "<div class='cap'>没有发现可定位的逻辑或低级错误；仍建议人工复核关键论证。</div>"
       : "";
+    updateAiQueueBar();
+    updateAiQueuedCards();
     return;
   }
-  const typeLabel = {
-    logic: "逻辑", contradiction: "自相矛盾", reference: "指代",
-    negation: "否定/条件", term: "术语", typo: "文字", omission: "漏译",
-    other: "其他",
-  };
-  const sevLabel = { high: "高", medium: "中", low: "低" };
-  const unresolvedCards = [];
-  const resolvedCards = [];
-  issues.forEach((x, index) => {
-    const sev = String(x.severity || "medium");
-    const typ = String(x.type || "other");
-    const confidence = String(x.confidence || "medium");
-    const confLabel = { high: "高可信", medium: "中可信", low: "低可信" }[confidence] || "待判断";
-    const quoteText = (x.type === "omission" &&
-        (String(x.quote || "").includes("尚未翻译") || String(x.quote || "").includes("无译文")))
-      ? (x.original || x.quote || "") : (x.quote || "");
-    const card = "<div class='ai-review-issue sev-" + esc(sev) +
-      (x.resolved ? " ai-review-issue-resolved" : "") +
-      "' data-reliable='" + (x.reliable ? "1" : "0") + "'>" +
-      "<div class='ai-review-issue-head'><b>" + esc(typeLabel[typ] || typ) +
-      "</b><span class='tag2'>" + esc(sevLabel[sev] || sev) + "</span>" +
-      "<span class='tag2 conf-" + esc(confidence) + "'>" + esc(confLabel) + "</span>" +
-      (x.unit_id ? "<span class='cap'>" + esc(x.unit_id) + "</span>" : "") + "</div>" +
-      (quoteText ? "<div class='ai-review-quote'>" + esc(quoteText) + "</div>" : "") +
-      "<div>" + esc(x.problem || "") + "</div>" +
-      (x.suggestion ? "<div class='ai-review-suggest'>建议：" + esc(x.suggestion) + "</div>" : "") +
-      "<div class='ai-review-actions'>" +
-      (x.resolved ? "" :
-        "<button class='mini ai-adopt' type='button' data-i='" + esc(index) + "'>采纳建议</button>" +
-        "<button class='mini ai-manual' type='button' data-i='" + esc(index) + "'>人工修改</button>") +
-      "<button class='mini ai-unit' type='button' data-i='" + esc(index) + "'>显示原文段落</button>" +
-      "</div>" +
-      (x.resolved
-        ? "<div class='ai-review-resolved'>已处理" +
-          (x.resolved_by === "adopt" ? "（采纳 AI 建议）" : "（人工修改）") + "</div>"
-        : "") +
-      "</div>";
-    if (x.resolved) resolvedCards.push(card);
-    else unresolvedCards.push(card);
-  });
-  const unresolvedHtml = unresolvedCards.join("") ||
-    "<div class='cap'>没有未处理的审阅问题。</div>";
-  const resolvedHtml = resolved.length
-    ? "<details class='ai-resolved-archive'><summary>已处理 " + resolved.length +
-      " 条（展开查看）</summary><div class='ai-resolved-list'>" +
-      resolvedCards.join("") + "</div></details>"
-    : "";
-  box.innerHTML = unresolvedHtml + resolvedHtml;
-  box.querySelectorAll(".ai-adopt").forEach((btn) => {
-    btn.onclick = () => adoptAiIssue(Number(btn.dataset.i));
-  });
-  box.querySelectorAll(".ai-manual").forEach((btn) => {
-    btn.onclick = () => manualAiIssue(Number(btn.dataset.i));
-  });
-  box.querySelectorAll(".ai-unit").forEach((btn) => {
-    btn.onclick = () => showAiUnit(Number(btn.dataset.i));
-  });
-  applyAiReviewFilter();
+  renderAiUnresolvedPage();
+  renderAiResolvedArchive();
+  updateAiQueueBar();
+  updateAiQueuedCards();
 }
 
 let _pollAiReviewInflight = false;
@@ -7251,10 +7739,23 @@ async function pollAiReview() {
   _pollAiReviewInflight = true;
   try {
     const data = await api(aiReviewUrl());
+    const state = String(data.state || "");
+    const previous = S.aiReviewLastState || "";
     renderAiReview(data);
-    if (String(data.state || "") !== "running" && !data.running) {
+    if (!window.AndroidBackground && previous === "running"
+        && ["done", "failed", "interrupted", "cancelled"].includes(state)) {
+      const ok = state === "done";
+      const count = (data.issues || []).filter((x) => !x.resolved).length;
+      notifyCompletion(
+        "ai-review:" + S.bookId + ":" + (data.finished_at || "") + ":" + state,
+        ok ? "AI 通篇审阅完成" : "AI 通篇审阅已中断",
+        ok ? "发现 " + count + " 条待处理问题；打开应用查看审阅结果。"
+           : (data.message || "审阅任务已停止，打开应用继续。"),
+        !ok, true);
+    }
+    S.aiReviewLastState = state;
+    if (state !== "running" && !data.running) {
       if (AI_REVIEW_TIMER) { clearInterval(AI_REVIEW_TIMER); AI_REVIEW_TIMER = null; }
-      S.androidWatch_ai_review = "";
     }
   } catch (e) { /* review polling is non-critical */ }
   finally { _pollAiReviewInflight = false; }
@@ -7277,10 +7778,6 @@ async function startAiReview() {
   try {
     const data = await post(aiReviewUrl(), {});
     renderAiReview(data);
-    if (window.AndroidBackground) {
-      AndroidBackground.stop();
-      startAndroidWatch("ai_review", S.bookId, true);
-    }
     if (AI_REVIEW_TIMER) clearInterval(AI_REVIEW_TIMER);
     AI_REVIEW_TIMER = setInterval(pollAiReview, 1600);
   } catch (e) {
@@ -7293,10 +7790,9 @@ async function startAiReview() {
 async function loadAiReview() {
   if (!S.bookId) return;
   try {
-    const data = await api(aiReviewUrl());
+    const data = await api(aiReviewUrl() + "?include_resolved=0");
     renderAiReview(data);
     if ((data.state === "running" || data.running) && !AI_REVIEW_TIMER) {
-      if (window.AndroidBackground) startAndroidWatch("ai_review", S.bookId);
       AI_REVIEW_TIMER = setInterval(pollAiReview, 1600);
     }
   } catch (e) { /* no review yet */ }
@@ -7330,7 +7826,6 @@ async function resumeAiReview() {
   try {
     const data = await post(aiReviewUrl() + "/resume", {});
     renderAiReview(data);
-    if (window.AndroidBackground) startAndroidWatch("ai_review", S.bookId, true);
     if (AI_REVIEW_TIMER) clearInterval(AI_REVIEW_TIMER);
     AI_REVIEW_TIMER = setInterval(pollAiReview, 1400);
   } catch (e) {
@@ -7352,8 +7847,6 @@ async function terminateAiReview() {
     const data = await post(aiReviewUrl() + "/terminate", {});
     if (AI_REVIEW_TIMER) { clearInterval(AI_REVIEW_TIMER); AI_REVIEW_TIMER = null; }
     AI_BUTTON_PENDING = "";
-    if (window.AndroidBackground) AndroidBackground.stopWatch("ai_review");
-    S.androidWatch_ai_review = "";
     setAiReviewExpanded(false);
     if ($("aiReviewIssues")) $("aiReviewIssues").innerHTML = "";
     if ($("aiReviewPanel")) $("aiReviewPanel").hidden = true;
@@ -7371,58 +7864,89 @@ async function terminateAiReview() {
 
 async function adoptAiIssue(index) {
   const issue = (AI_REVIEW_DATA.issues || [])[index];
-  if (!issue) return;
-  const button = document.querySelector(".ai-adopt[data-i='" + index + "']");
-  if (button) button.disabled = true;
-  if ($("aiReviewMeta")) $("aiReviewMeta").textContent =
-    issue.replacement ? "正在应用 AI 建议…" : "AI 正在为这一段生成替换译文…";
-  try {
-    await post(aiReviewUrl() + "/apply",
-      {issue_id: issue.id, text: issue.replacement || "", mode: "adopt"});
-    issue.resolved = true;
-    issue.resolved_by = "adopt";
-    renderAiReview(AI_REVIEW_DATA);
-    await loadAiReview();
-    await loadUnits();
-    if ($("aiReviewMeta")) $("aiReviewMeta").textContent = "已采纳并写入译文";
-  } catch (e) {
-    if (button) button.disabled = false;
-    if ($("aiReviewMeta")) $("aiReviewMeta").textContent = "采纳失败：" + e.message;
-    alert("采纳失败：" + e.message);
+  if (!issue || issue.resolved) return;
+  if (AI_FLUSHING_IDS.has(issue.id)) return;
+  const existing = aiQueuedEntry(issue.id);
+  if (existing) {
+    aiQueueDrop(issue.id);
+    updateAiQueueBar();
+    updateAiIssueCard(issue.id);
+    aiDeleteQueueEntry(issue.id);
+    return;
   }
+  const entry = {
+    issue_id: issue.id,
+    text: issue.replacement || "",
+    mode: "adopt",
+    queued_at: new Date().toISOString(),
+  };
+  aiQueuePush(entry);
+  updateAiQueueBar();
+  updateAiIssueCard(issue.id);
+  if ($("aiReviewMeta")) $("aiReviewMeta").textContent = "已加入待应用队列";
+  aiPersistQueueEntry(entry);
+  aiMaybeAutoFlush();
 }
 
 async function adoptAllAiIssues() {
   const unresolved = (AI_REVIEW_DATA.issues || []).filter((x) => !x.resolved);
-  const list = unresolved;
+  const list = unresolved.filter(isAiAutoAcceptable);
+  const heldBack = unresolved.length - list.length;
   if (!list.length || AI_BATCH_RUNNING) return;
   const ok = typeof showAppConfirm === "function"
-    ? await showAppConfirm("一键接受全部建议",
-        "将自动采纳全部 " + list.length + " 条待处理建议。",
+    ? await showAppConfirm("一键接受高置信",
+        "将极速应用 " + list.length + " 条高置信安全建议（纯本地，无需等待大模型）；其余 " +
+        heldBack + " 条中/低置信或语义建议将保留供人工复核。",
         "开始接受")
-    : confirm("将自动接受全部 " + list.length + " 条待处理建议，继续吗？");
+    : confirm("将极速应用 " + list.length + " 条高置信安全建议；其余 " + heldBack + " 条保留人工复核，继续吗？");
   if (!ok) return;
   AI_BATCH_RUNNING = true;
+  AI_FLUSH_RUNNING = true;
+  const items = list.map((x) => ({issue_id: x.id, text: x.replacement || "", mode: "adopt"}));
+  items.forEach((it) => AI_FLUSHING_IDS.add(it.issue_id));
   const button = $("btnAiAdoptAll");
-  if (button) { button.disabled = true; button.hidden = false; button.textContent = "正在自动接受 " + list.length + " 条…"; }
+  const spinner = "<span class='et-spinner'></span>";
+  if (button) {
+    button.disabled = true; button.hidden = false;
+    button.innerHTML = spinner + "正在应用 " + list.length + " 条…";
+  }
+  if ($("aiQueueSpinner")) $("aiQueueSpinner").hidden = false;
+  if ($("aiQueueMsg")) $("aiQueueMsg").textContent = "正在应用 " + list.length + " 条…";
   let applied = 0;
   let failed = [];
+  let res = null;
   try {
-    const res = await post(aiReviewUrl() + "/apply-batch",
-      {items: list.map((x) => ({issue_id: x.id, text: x.replacement || "", mode: "adopt"}))});
+    res = await post(aiReviewUrl() + "/apply-batch",
+      {items: items, generate_missing: false, snapshot: true, strict_safety: true});
     applied = Number((res && res.applied) || 0);
     failed = (res && res.failed) || [];
   } catch (e) {
     failed = [{error: e.message}];
   }
+  const appliedIds = (res && res.applied_ids) || [];
+  AI_PENDING_QUEUE = (AI_PENDING_QUEUE || []).filter(
+    (x) => !appliedIds.includes(x.issue_id));
+  aiSaveLocalQueue();
+  (AI_REVIEW_DATA.issues || []).forEach((x) => {
+    if (appliedIds.includes(x.id)) { x.resolved = true; x.resolved_by = x.resolved_by || "adopt"; }
+  });
+  if (res && res.updated_units) aiSyncUnitsIntoDom(res.updated_units);
+  if (res && res.resolved_count != null) AI_RESOLVED_COUNT = Number(res.resolved_count) || AI_RESOLVED_COUNT;
+  if (res && res.pending_queue != null) AI_PENDING_QUEUE = res.pending_queue;
   AI_BATCH_RUNNING = false;
-  await loadAiReview();
-  await loadUnits();
+  AI_FLUSH_RUNNING = false;
+  AI_FLUSHING_IDS.clear();
+  AI_GROUPS_CACHE = null;
+  if ($("aiQueueSpinner")) $("aiQueueSpinner").hidden = true;
+  if ($("aiQueueMsg")) $("aiQueueMsg").textContent = failed.length
+    ? "部分失败 " + failed.length + " 条" : "已应用 " + applied + " 条";
+  const box = $("aiReviewIssues");
+  const scrollTop = box ? box.scrollTop : 0;
+  renderAiReview(AI_REVIEW_DATA);
+  if (box) box.scrollTop = scrollTop;
   if (failed.length) {
     alert("批量采纳完成 " + applied + "/" + list.length + " 条；失败：\n" +
       failed.slice(0, 5).map((f) => (f.issue_id ? f.issue_id + "：" : "") + (f.error || "")).join("\n"));
-  } else if (button) {
-    button.textContent = "已自动接受 " + applied + " 条";
   }
 }
 
@@ -7436,8 +7960,11 @@ function manualAiIssue(index) {
       : (issue.quote ? "相关引文：" + issue.quote : "");
   }
   if ($("aiEditText")) {
-    $("aiEditText").value = issue.translation ||
-      (issue.type === "omission" ? "" : (issue.quote || ""));
+    const queued = aiQueuedEntry(issue.id);
+    let draft = "";
+    try { draft = window.localStorage.getItem(aiDraftKey(issue.id)) || ""; } catch (e) { draft = ""; }
+    $("aiEditText").value = (queued && queued.mode === "manual" && queued.text) ? queued.text
+      : (draft || issue.translation || (issue.type === "omission" ? "" : (issue.quote || "")));
     $("aiEditOverlay").hidden = false;
     $("aiEditText").focus();
   }
@@ -7457,25 +7984,20 @@ async function confirmAiEdit() {
     return;
   }
   if ($("btnAiEditConfirm")) $("btnAiEditConfirm").disabled = true;
-  try {
-    await post(aiReviewUrl() + "/apply",
-      {issue_id: issue.id, text: text, mode: "manual"});
-    issue.resolved = true;
-    issue.resolved_by = "manual";
-    closeAiEdit();
-    renderAiReview(AI_REVIEW_DATA);
-    await loadAiReview();
-    await loadUnits();
-  } catch (e) {
-    if ($("aiEditSource")) $("aiEditSource").textContent = "保存失败：" + e.message;
-  } finally {
-    if ($("btnAiEditConfirm")) $("btnAiEditConfirm").disabled = false;
-  }
+  const entry = {
+    issue_id: issue.id, text: text, mode: "manual",
+    queued_at: new Date().toISOString(),
+  };
+  aiQueuePush(entry);
+  try { window.localStorage.removeItem(aiDraftKey(issue.id)); } catch (e) { /* ignore */ }
+  closeAiEdit();
+  updateAiQueueBar();
+  updateAiIssueCard(issue.id);
+  if ($("aiReviewMeta")) $("aiReviewMeta").textContent = "已加入待应用队列（人工修改）";
+  aiPersistQueueEntry(entry);
+  aiMaybeAutoFlush();
+  if ($("btnAiEditConfirm")) $("btnAiEditConfirm").disabled = false;
 }
-
-
-
-
 
 /* ---------------- online dictionary popup ---------------- */
 let DICT_TIMER = null;
@@ -7600,7 +8122,8 @@ function selectedDictionaryWord() {
 
 function selectedTextareaLookup() {
   const ta = document.activeElement;
-  if (!ta || ta.id !== "aiEditText" || ta.selectionStart === ta.selectionEnd) return null;
+  if (!ta || ["aiEditText", "aiUnitSource", "aiUnitTranslation"].indexOf(ta.id) < 0 ||
+      ta.selectionStart === ta.selectionEnd) return null;
   const word = cleanDictWord(ta.value.slice(ta.selectionStart, ta.selectionEnd));
   if (!word) return null;
   return {word: word, rect: ta.getBoundingClientRect()};
@@ -7719,6 +8242,8 @@ document.addEventListener("keydown", function (event) {
 
 function closeAiUnit() {
   if ($("aiUnitOverlay")) $("aiUnitOverlay").hidden = true;
+  document.body.classList.remove("ai-unit-open");
+  aiSetPageInert(false);
 }
 
 function showAiUnit(index) {
@@ -7726,18 +8251,17 @@ function showAiUnit(index) {
   const overlay = $("aiUnitOverlay");
   if (!issue || !overlay) return;
   overlay.hidden = false;
+  document.body.classList.add("ai-unit-open");
+  aiSetPageInert(true);
   if ($("aiUnitMeta")) $("aiUnitMeta").textContent =
     (issue.unit_id || "") + (issue.type ? " · " + issue.type : "");
-  if ($("aiUnitSource")) $("aiUnitSource").textContent =
-    issue.original || issue.quote || "（没有原文）";
-  if ($("aiUnitTranslation")) $("aiUnitTranslation").textContent =
-    issue.translation || "（该段暂无译文）";
+  aiUnitBoxValue("aiUnitSource", issue.original || issue.quote || "（没有原文）");
+  aiUnitBoxValue("aiUnitTranslation", issue.translation || "（该段暂无译文）");
   api(aiReviewUrl() + "/unit?unit_id=" + encodeURIComponent(issue.unit_id || ""))
     .then((data) => {
       if (overlay.hidden) return;
-      if ($("aiUnitSource")) $("aiUnitSource").textContent = data.source || "（没有原文）";
-      if ($("aiUnitTranslation")) $("aiUnitTranslation").textContent =
-        data.translation || "（该段暂无译文）";
+      aiUnitBoxValue("aiUnitSource", data.source || "（没有原文）");
+      aiUnitBoxValue("aiUnitTranslation", data.translation || "（该段暂无译文）");
     }).catch((e) => {
       if ($("aiUnitMeta")) $("aiUnitMeta").textContent = "读取失败：" + e.message;
     });
@@ -7751,13 +8275,61 @@ document.addEventListener("pointerdown", function (event) {
   if (event.target === overlay || (card && !card.contains(event.target))) closeAiUnit();
 }, true);
 document.addEventListener("keydown", function (event) {
+  const overlay = $("aiUnitOverlay");
+  if (overlay && !overlay.hidden && (event.ctrlKey || event.metaKey) &&
+      String(event.key || "").toLowerCase() === "a") {
+    event.preventDefault();
+    const active = document.activeElement;
+    let box = (active && (active.id === "aiUnitSource" || active.id === "aiUnitTranslation"))
+      ? active : ($("aiUnitSource"));
+    if (box) {
+      box.focus();
+      if (typeof box.select === "function") box.select();
+    }
+    return;
+  }
   if (event.key === "Escape") closeAiUnit();
+});
+if ($("btnCopyAiUnitSource")) {
+  $("btnCopyAiUnitSource").onclick = () => copyAiUnitBox("aiUnitSource", "btnCopyAiUnitSource");
+}
+if ($("btnCopyAiUnitTranslation")) {
+  $("btnCopyAiUnitTranslation").onclick =
+    () => copyAiUnitBox("aiUnitTranslation", "btnCopyAiUnitTranslation");
+}
+if ($("btnAiQueueFlush")) {
+  $("btnAiQueueFlush").onclick = () => flushAiPendingQueue({keepLatest: 0, auto: false});
+}
+if ($("btnAiQueueClear")) $("btnAiQueueClear").onclick = clearAiPendingQueue;
+if ($("aiEditText")) {
+  $("aiEditText").addEventListener("input", function () {
+    const issue = (AI_REVIEW_DATA.issues || [])[AI_EDIT_INDEX];
+    if (!issue) return;
+    try {
+      window.localStorage.setItem(aiDraftKey(issue.id), $("aiEditText").value);
+    } catch (e) { /* ignore */ }
+  });
+}
+window.addEventListener("beforeunload", function () { aiSaveLocalQueue(); });
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState === "hidden") aiSaveLocalQueue();
+});
+["aiUnitSource", "aiUnitTranslation"].forEach((id) => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener("mouseup", scheduleDictionaryLookup);
+  el.addEventListener("keyup", scheduleDictionaryLookup);
 });
 
 
 function applyAiReviewFilter() {
   const box = $("aiReviewIssues");
   if (!box) return;
+  if (AI_REVIEW_FILTER === "groups") {
+    const empty = $("aiReviewFilterEmpty");
+    if (empty) empty.hidden = true;
+    return;
+  }
   let visible = 0;
   let total = 0;
   box.querySelectorAll(".ai-review-issue:not(.ai-review-issue-resolved)").forEach((card) => {
@@ -7806,10 +8378,19 @@ function lookupManualWord() {
 }
 
 
-/* ---------------- PDF OCR (mobile vision mode) ---------------- */
+/* ---------------- PDF OCR (pdf2epub bridge) ---------------- */
 let _ocrJobId = "";
 let _ocrTimer = null;
 let _ocrPollInflight = false;
+
+let _ocrModeInitialized = false;
+
+function togglePdfOcrMode() {
+  const mode = $("ocrMode") ? $("ocrMode").value : "local_gpu";
+  const isVision = mode === "vision";
+  if ($("ocrLocalOpts")) $("ocrLocalOpts").hidden = isVision;
+  if ($("ocrVisionOpts")) $("ocrVisionOpts").hidden = !isVision;
+}
 
 async function resolvePdfOcrPath(outId) {
   let pdfPath = ($("ocrPdfPath") ? $("ocrPdfPath").value : "").trim();
@@ -7834,28 +8415,71 @@ async function loadPdfOcrStatus(refresh = false) {
     const m = r.inherited_model || {};
     const vName = m.vision_model ? (" · 视觉模型：<b>" + esc(m.vision_model) + "</b>") : "";
     const modelLine = m.mock
-      ? "<span class='warn'>当前为离线模拟模式（视觉识别将返回模拟结果）</span>"
+      ? "<span class='warn'>当前为离线模拟模式（AI 校对与视觉识别将返回模拟结果）</span>"
       : ("沿用翻译台模型：<b>" + esc(m.label || m.provider || "自定义") + " / " + esc(m.model || "未指定") + "</b>" + vName
          + (m.has_key ? " <span class='ok'>（API Key 已就绪）</span>" : " <span class='warn'>（未配置 Key）</span>"));
-    const canRun = Boolean(r.vision_available);
+
+    // Contract v1 §3.2: engine_source / paddle_available / paddle_device / mineru_available / local_mode_label
+    const paddleAvailable = Boolean(r.paddle_available);
+    const paddleDevice = String(r.paddle_device || (paddleAvailable ? "cpu" : "none")).toLowerCase();
+    const mineruAvailable = Boolean(r.mineru_available);
+    const engineSource = String(r.engine_source || (r.available ? "embedded" : "missing")).toLowerCase();
+
+    if ($("ocrMode") && !_ocrModeInitialized) {
+      const autoMode = r.default_mode || (paddleAvailable ? "local_gpu" : "vision");
+      $("ocrMode").value = autoMode;
+      _ocrModeInitialized = true;
+    }
+    togglePdfOcrMode();
+
+    const canRun = Boolean(r.available || r.vision_available);
     if ($("btnOcrStart")) {
       $("btnOcrStart").dataset.ocrForceDisabled = canRun ? "0" : "1";
       const curRunning = Boolean(_ocrJobId && _ocrJobsById[_ocrJobId] && _ocrJobsById[_ocrJobId].state === "running");
       $("btnOcrStart").disabled = !canRun || curRunning;
     }
+
+    const doc = r.doctor || {};
+    const engineLine = engineSource === "embedded"
+      ? "<span class='ok'>内置已就绪</span>"
+      : (engineSource === "external"
+        ? "<span class='ok'>外置</span>"
+        : "<span class='warn'>未就绪</span>");
+    const paddleLine = paddleAvailable
+      ? ("<span class='ok'>" + (paddleDevice === "gpu" ? "GPU" : "CPU") + "</span>")
+      : "<span class='warn'>未安装 Paddle：可按 README 安装启用本地免费 OCR，当前可使用视觉大模型模式</span>";
+    const mineruLine = mineruAvailable
+      ? "<span class='ok'>已就绪</span>"
+      : "<span class='hint'>未安装，自动使用纯 Paddle 模式</span>";
+    const modeLabel = r.local_mode_label
+      ? ("<div class='hint' style='margin-top:4px'>本地模式：" + esc(r.local_mode_label) + "</div>")
+      : "";
+    const reasonLine = (!r.available && r.reason)
+      ? ("<div class='hint' style='margin-top:4px'>" + esc(r.reason) + "</div>")
+      : "";
+    const doctorLine = (doc.mineru || doc.ocr)
+      ? ("<div class='hint' style='margin-top:4px'>自检："
+         + esc(doc.ocr && doc.ocr.ok ? "PP-OCRv6 就绪" : "PP-OCRv6 待检查") + " · "
+         + esc(doc.mineru && doc.mineru.ok ? "MinerU 就绪" : "MinerU 待检查") + "</div>")
+      : "";
     box.innerHTML =
-      "<div><span class='ok'>省流视觉识别就绪</span>（Android 原生去白边 + 灰度压缩 + 两页竖拼）</div>"
+      "<div>pdf2epub 内核：" + engineLine + "</div>"
+      + "<div>Paddle OCR：" + paddleLine + "</div>"
+      + "<div>MinerU：" + mineruLine + "</div>"
+      + modeLabel
+      + reasonLine
+      + doctorLine
+      + (r.root ? ("<div class='hint' style='margin-top:4px'>本地引擎路径：" + esc(r.root) + "</div>") : "")
       + "<div style='margin-top:6px'>" + modelLine + "</div>";
   } catch (e) {
     box.innerHTML = "<span class='warn'>状态读取失败：" + esc(e.message) + "</span>";
   }
 }
-
 async function estimatePdfOcr() {
   try {
     const pdfPath = await resolvePdfOcrPath("ocrEstimateOut");
     if (!pdfPath) {
-      out("ocrEstimateOut", "<span class='warn'>请先选择 PDF 文件或输入路径</span>");
+      out("ocrEstimateOut", "<span class='warn'>请先输入 PDF 路径或选择 PDF 文件</span>");
       return;
     }
     out("ocrEstimateOut", "正在分析页数与文字层…");
@@ -7889,7 +8513,7 @@ function syncPdfOcrControls(job) {
   if (cancelBtn) {
     cancelBtn.hidden = !running;
     cancelBtn.disabled = cancelling;
-    cancelBtn.textContent = cancelling ? "正在取消…" : "取消";
+    cancelBtn.textContent = cancelling ? "正在取消…" : "取消识别";
   }
   if (resumeBtn) {
     resumeBtn.hidden = !resumable;
@@ -7903,7 +8527,7 @@ function syncPdfOcrControls(job) {
 
 function startPdfOcrPolling() {
   if (_ocrTimer) return;
-  _ocrTimer = setInterval(pollPdfOcrJob, 1500);
+  _ocrTimer = setInterval(pollPdfOcrJob, 1200);
 }
 
 function stopPdfOcrPolling() {
@@ -7913,14 +8537,23 @@ function stopPdfOcrPolling() {
 async function startPdfOcr() {
   const pdfPath = await resolvePdfOcrPath("ocrOut");
   if (!pdfPath) {
-    out("ocrOut", "<span class='warn'>请选择 PDF 文件或输入本机路径</span>");
+    out("ocrOut", "<span class='warn'>请输入本机 PDF 路径或选择 PDF 文件</span>");
     return;
   }
   stopPdfOcrPolling();
+  const mode = $("ocrMode") ? $("ocrMode").value : "auto";
   const payload = {
     path: pdfPath,
     title: ($("ocrTitle") ? $("ocrTitle").value : "").trim(),
-    mode: "vision",
+    mode,
+    ocr_model: $("ocrModel") ? $("ocrModel").value : "PP-OCRv6_medium",
+    dpi: Number($("ocrDpi") ? $("ocrDpi").value : 250) || 250,
+    image_profile: $("ocrProfile") ? $("ocrProfile").value : "old_book",
+    detect_spread: Boolean($("ocrSpread") && $("ocrSpread").checked),
+    use_mineru: Boolean($("ocrUseMineru") && $("ocrUseMineru").checked),
+    preserve_pdf_layout: Boolean($("ocrPreserveLayout") && $("ocrPreserveLayout").checked),
+    ai_correct: Boolean($("ocrAiCorrect") && $("ocrAiCorrect").checked),
+    ai_notes: Boolean($("ocrAiNotes") && $("ocrAiNotes").checked),
     auto_import: Boolean($("ocrAutoImport") && $("ocrAutoImport").checked),
     page_range: ($("ocrPageRange") ? $("ocrPageRange").value : "").trim(),
     max_side: Number($("ocrMaxSide") ? $("ocrMaxSide").value : 1280) || 1280,
@@ -7933,9 +8566,9 @@ async function startPdfOcr() {
     if ($("btnOcrCancel")) {
       $("btnOcrCancel").hidden = false;
       $("btnOcrCancel").disabled = false;
-      $("btnOcrCancel").textContent = "取消";
+      $("btnOcrCancel").textContent = "取消识别";
     }
-    out("ocrOut", "正在启动手机端 PDF 视觉识别…");
+    out("ocrOut", "正在启动 PDF 识别管线…");
     const job = await post("/api/pdf-ocr/start", payload);
     _ocrJobId = job.job_id;
     _ocrJobsById[_ocrJobId] = job;
@@ -7949,12 +8582,38 @@ async function startPdfOcr() {
   }
 }
 
+function _fmtDuration(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return "0秒";
+  const s = Math.round(n);
+  if (s < 60) return s + "秒";
+  const m = Math.floor(s / 60);
+  const rs = s % 60;
+  if (m < 60) return rs ? (m + "分" + rs + "秒") : (m + "分");
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? (h + "小时" + rm + "分") : (h + "小时");
+}
+
 function renderPdfOcrJob(job) {
   if (!job) return;
   if ($("ocrProgressPanel")) $("ocrProgressPanel").hidden = false;
   if ($("ocrStageLabel")) $("ocrStageLabel").textContent = job.stage || job.state || "运行中";
   if ($("ocrProgressBar")) $("ocrProgressBar").style.width = Math.max(0, Math.min(100, Number(job.progress || 0))) + "%";
   if ($("ocrProgressText")) $("ocrProgressText").textContent = (job.progress || 0) + "% · " + (job.message || "");
+  const etaEl = $("ocrEtaText");
+  if (etaEl) {
+    if (job.state === "running" || job.state === "queued") {
+      const etaPart = job.eta_sec != null
+        ? " · 预计剩余约 " + _fmtDuration(job.eta_sec)
+        : " · 预计剩余计算中…";
+      etaEl.textContent = "已用 " + _fmtDuration(job.elapsed_sec) + etaPart;
+    } else if (job.state === "done") {
+      etaEl.textContent = "总耗时 " + _fmtDuration(job.elapsed_sec);
+    } else {
+      etaEl.textContent = "";
+    }
+  }
   if ($("ocrLogs")) {
     $("ocrLogs").textContent = (job.logs || []).join("\n");
     $("ocrLogs").scrollTop = $("ocrLogs").scrollHeight;
@@ -7974,7 +8633,7 @@ async function pollPdfOcrJob() {
       loadPdfOcrJobs();
       if (job.state === "done") {
         out("ocrOut", "<span class='ok'>识别完成！</span>"
-          + (job.book_id ? " 已自动导入工作台。" : " 可在下方列表导入工作台或下载 EPUB。"));
+          + (job.book_id ? " 已自动导入工作台。" : " 可在右侧列表导入工作台或下载 EPUB。"));
         if (job.book_id) await loadProjects();
       } else if (job.state === "cancelled" || job.state === "interrupted") {
         out("ocrOut", "<span class='warn'>" + esc(job.message || "识别已暂停/中断") + "，可点击「继续识别」从断点续跑。</span>");
@@ -8060,9 +8719,8 @@ async function importPdfOcrJob(jobId) {
     const r = await post("/api/pdf-ocr/jobs/" + encodeURIComponent(jobId) + "/import", {});
     await loadProjects();
     if (r.book_id) {
+      showView("work");
       await selectBook(r.book_id);
-      if (typeof mobileGo === "function" && isMobileLayout()) mobileGo("prepare");
-      else showView("work");
     }
   } catch (e) {
     alert("导入工作台失败：" + e.message);
@@ -8105,7 +8763,7 @@ function openPdfOcrJobModal(jobId) {
   }
   const btnImport = $("ocrJobBtnImport");
   const btnOpenWith = $("ocrJobBtnOpenWith");
-  const btnShare = $("ocrJobBtnShare");
+  const btnFolder = $("ocrJobBtnFolder");
   const btnCancel = $("ocrJobBtnCancel");
   const btnResume = $("ocrJobBtnResume");
   const btnMonitor = $("ocrJobBtnMonitor");
@@ -8113,7 +8771,7 @@ function openPdfOcrJobModal(jobId) {
 
   if (btnImport) btnImport.hidden = !done;
   if (btnOpenWith) btnOpenWith.hidden = !done;
-  if (btnShare) btnShare.hidden = !done;
+  if (btnFolder) btnFolder.hidden = !done;
   if (btnResume) btnResume.hidden = !resumable;
   if (btnMonitor) btnMonitor.hidden = !(running || resumable);
   if (btnStop) btnStop.hidden = !running;
@@ -8161,30 +8819,29 @@ function openPdfOcrJobModal(jobId) {
   if (btnOpenWith) {
     btnOpenWith.onclick = async () => {
       close();
-      if (window.AndroidShare && typeof AndroidShare.openFile === "function") {
-        AndroidShare.openFile(dlUrl, fileName);
-      } else {
-        try {
-          const res = await post("/api/pdf-ocr/jobs/" + encodeURIComponent(jobId) + "/open", { mode: "file" });
-          if (!res.ok) alert(res.error || "无法直接打开，请使用下载");
-        } catch (e) {
-          window.location.href = dlUrl;
-        }
+      try {
+        const res = await post("/api/pdf-ocr/jobs/" + encodeURIComponent(jobId) + "/open", { mode: "file" });
+        if (!res.ok) alert(res.error || "当前环境不支持直接拉起外部应用");
+      } catch (e) {
+        window.location.href = dlUrl;
       }
     };
   }
-  if (btnShare) {
-    btnShare.onclick = () => {
+  if (btnFolder) {
+    btnFolder.onclick = async () => {
       close();
-      if (window.AndroidShare && typeof AndroidShare.shareFile === "function") {
-        AndroidShare.shareFile(dlUrl, fileName);
-      } else {
-        const a = document.createElement("a");
-        a.href = dlUrl;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+      try {
+        const res = await post("/api/pdf-ocr/jobs/" + encodeURIComponent(jobId) + "/open", { mode: "folder" });
+        if (!res.ok) {
+          const a = document.createElement("a");
+          a.href = dlUrl;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+      } catch (e) {
+        window.location.href = dlUrl;
       }
     };
   }
@@ -8279,17 +8936,25 @@ async function loadPdfOcrJobs() {
       }
 
       const hint = done
-        ? "<div class='ocr-job-hint'>点击选中：导入工作台或选择其他打开方式 →</div>"
+        ? "<div class='ocr-job-hint'>点击选中：导入工作台或选择打开方式 →</div>"
         : running
           ? "<div class='ocr-job-hint'>点击卡片切换监控进度，或直接取消识别</div>"
           : resumable
             ? "<div class='ocr-job-hint'>点击卡片查看操作弹窗，或直接继续识别</div>"
             : "";
 
+      const rawPct = Number(j.progress || 0);
+      const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+      const runningBar = running
+        ? "<div class='pbar pbar-sm'><div class='pbar-in' style='width:" + pct + "%'></div></div>"
+          + "<div class='ocr-progress-meta'><span class='hint'>已用 " + _fmtDuration(j.elapsed_sec) + "</span>"
+          + "<span class='hint'>" + (j.eta_sec != null ? ("预计剩余约 " + _fmtDuration(j.eta_sec)) : "预计剩余计算中…") + "</span></div>"
+        : "";
+
       return "<div class='" + cardClass + "' data-job-id='" + esc(j.job_id) + "'" + onclickAttr + ">"
         + "<div><b>" + esc(j.title || j.job_id) + "</b> " + st + esc(meta) + "</div>"
         + "<div class='hint'>" + esc(j.message || "") + " · " + esc(j.started_at || "") + "</div>"
-        + hint + actions + "</div>";
+        + runningBar + hint + actions + "</div>";
     }).join("");
   } catch (e) {
     box.innerHTML = "<p class='warn'>加载记录失败：" + esc(e.message) + "</p>";

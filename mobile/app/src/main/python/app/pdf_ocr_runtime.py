@@ -429,6 +429,7 @@ def _ensure_venv(venv: Path, job: dict) -> str:
 def _run_install(job: dict, index_url: str) -> None:
     comps = job["components"]
     device = job["device"]
+    errors: list[str] = []
     try:
         job["state"] = "running"
         total = max(1, len(comps))
@@ -440,6 +441,7 @@ def _run_install(job: dict, index_url: str) -> None:
                 job["message"] = "安装基础依赖"
                 ok = _pip(sys.executable, _BASE_DEPS, job, index_url)
                 if not ok:
+                    errors.append("基础依赖安装失败")
                     _log(job, "base deps install reported errors (continuing)")
             elif comp == "paddle":
                 job["message"] = "安装 PaddleOCR"
@@ -453,6 +455,7 @@ def _run_install(job: dict, index_url: str) -> None:
                     save_config({"paddle_python": py})
                     _log(job, f"paddle ok ({r['device']})")
                 else:
+                    errors.append(f"PaddleOCR 探测失败: {r['error']}")
                     _log(job, "paddle probe failed: " + r["error"])
             elif comp == "mineru":
                 job["message"] = "安装 MinerU"
@@ -472,13 +475,19 @@ def _run_install(job: dict, index_url: str) -> None:
                     save_config({"mineru_cli": cli})
                     _log(job, "mineru cli: " + cli)
                 else:
+                    errors.append("未找到 MinerU CLI")
                     _log(job, "mineru cli not found in venv")
             job["progress"] = int((i + 1) * 100 / total)
         job["result_config"] = load_config()
-        job["state"] = "done"
-        job["stage"] = "done"
-        job["message"] = "完成"
         job["progress"] = 100
+        if errors:
+            job["state"] = "failed"
+            job["stage"] = "failed"
+            job["message"] = "安装未完全成功：" + "；".join(errors)[:260]
+        else:
+            job["state"] = "done"
+            job["stage"] = "done"
+            job["message"] = "完成"
     except Exception as e:  # noqa: BLE001
         job["state"] = "failed"
         job["message"] = str(e)[:300]

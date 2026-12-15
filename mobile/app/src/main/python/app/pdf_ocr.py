@@ -435,6 +435,35 @@ def _is_active(job_id: str) -> bool:
         return job_id in _ACTIVE_JOBS
 
 
+def _with_timing(job: dict[str, Any]) -> dict[str, Any]:
+    out = dict(job)
+    state = out.get("state")
+    elapsed: float | None = None
+    if isinstance(out.get("elapsed_sec"), (int, float)):
+        elapsed = round(float(out["elapsed_sec"]), 1)
+    started_at = out.get("started_at")
+    if state == "running" and isinstance(started_at, str) and started_at.strip():
+        try:
+            started = datetime.fromisoformat(started_at)
+            now = datetime.now(started.tzinfo) if started.tzinfo is not None else datetime.now()
+            elapsed = round(max(0.0, (now - started).total_seconds()), 1)
+        except (ValueError, TypeError):
+            pass
+    if elapsed is not None or state == "running":
+        out["elapsed_sec"] = elapsed if elapsed is not None else 0.0
+    try:
+        progress = float(out.get("progress") or 0)
+    except (TypeError, ValueError):
+        progress = 0.0
+    if state == "running" and 2 < progress < 100 and out.get("elapsed_sec") is not None and out["elapsed_sec"] >= 2:
+        out["eta_sec"] = max(1, round(out["elapsed_sec"] * (100.0 - progress) / max(1.0, progress - 2.0)))
+    elif state == "done":
+        out["eta_sec"] = 0
+    else:
+        out["eta_sec"] = None
+    return out
+
+
 def get_job(job_id: str) -> dict[str, Any]:
     with _LOCK:
         active = job_id in _ACTIVE_JOBS
@@ -447,7 +476,7 @@ def get_job(job_id: str) -> dict[str, Any]:
                 _save_job(cached)
             except Exception:
                 pass
-        return cached
+        return _with_timing(cached)
     data = store.read_json(_job_file(job_id), {})
     if not isinstance(data, dict) or not data.get("job_id"):
         raise FileNotFoundError(f"未找到识别任务：{job_id}")
@@ -458,7 +487,7 @@ def get_job(job_id: str) -> dict[str, Any]:
             if cached_now.get("state") == "running" and not active_now:
                 cached_now["state"] = "interrupted"
                 cached_now["message"] = "任务被服务重启或异常中断，可重新启动或续跑"
-            return cached_now
+            return _with_timing(cached_now)
         active = job_id in _ACTIVE_JOBS
     if data.get("state") == "running" and not active:
         data["state"] = "interrupted"
@@ -467,7 +496,7 @@ def get_job(job_id: str) -> dict[str, Any]:
             _save_job(data)
         except Exception:
             pass
-    return data
+    return _with_timing(data)
 
 
 def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
@@ -481,7 +510,7 @@ def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
         if not jf.is_file():
             continue
         try:
-            out.append(get_job(d.name))
+            out.append(_with_timing(get_job(d.name)))
         except Exception:
             continue
         if len(out) >= limit:
@@ -532,7 +561,11 @@ def _run_step(job: dict[str, Any], root: Path, env: dict[str, str],
     if _is_cancel_requested(job_id):
         raise RuntimeError("CANCELLED")
     py = _engine_python(root)
-    cmd = [str(py), "-m", *args]
+    first = str(args[0]) if args else ""
+    if first and (first.endswith(".py") or "/" in first or "\\" in first):
+        cmd = [str(py), *args]
+    else:
+        cmd = [str(py), "-m", *args]
     job.update({"stage": stage, "progress": p_start, "message": f"正在执行：{stage}…"})
     _save_job(job)
 
@@ -620,12 +653,13 @@ def _launch_job(
     two_up = bool(opts.get("two_up", True))
     concurrency = int(opts.get("concurrency") or 3)
     detect_spread = bool(opts.get("detect_spread", True))
+    use_mineru = bool(opts.get("use_mineru", False))
     preserve_pdf_layout = bool(opts.get("preserve_pdf_layout", False))
     ai_correct = bool(opts.get("ai_correct", False))
     ai_notes = bool(opts.get("ai_notes", False))
     auto_import = bool(opts.get("auto_import", True))
     ocr_model = str(opts.get("ocr_model") or "PP-OCRv6_medium")
-    dpi = int(opts.get("dpi") or 400)
+    dpi = int(opts.get("dpi") or 250)
     image_profile = str(opts.get("image_profile") or "old_book")
 
     root = pdf2epub_root() if (resolved_mode == "local_gpu" and is_desktop_supported()) else None
@@ -645,7 +679,7 @@ def _launch_job(
         mineru = _mineru_cli(root)
         if mineru is not None:
             env["IP2E_PARSER__CLI"] = str(mineru)
-        else:
+        if (not use_mineru) or (mineru is None):
             no_mineru = True
         mineru_home = _mineru_home(root)
         if mineru_home is not None:
@@ -688,13 +722,45 @@ def _launch_job(
                 }
             else:
                 assert root is not None
-                _run_step(job, root, env,
-                          ["app.cli", "prepare", "--pdf", str(src), "--project", str(proj_dir), "--json"],
-                          "图像预处理与渲染", 5, 18)
-                if detect_spread:
+                report_path = proj_dir / "report.json"
+                skip_prepare = False
+                if report_path.is_file():
+                    try:
+                        rep_data = json.loads(report_path.read_text(encoding="utf-8"))
+                        rep_pages = rep_data.get("pages") or []
+                        if rep_pages and all(Path(str(p.get("original") or "")).is_file() for p in rep_pages):
+                            skip_prepare = True
+                    except Exception:
+                        skip_prepare = False
+                if skip_prepare:
+                    job.setdefault("logs", []).append("[跳过] 已完成图像渲染与质量分析（复用 report.json）")
+                    job["stage"] = "图像预处理与渲染"
+                    job["progress"] = 18
+                    job["message"] = "已复用上次图像渲染结果，直接进入下一步…"
+                    _save_job(job)
+                else:
                     _run_step(job, root, env,
-                              ["app.cli", "spread", "--project", str(proj_dir), "--json"],
-                              "双页检测与切分", 18, 25)
+                              ["app.cli", "prepare", "--pdf", str(src), "--project", str(proj_dir), "--json"],
+                              "图像预处理与渲染", 5, 18)
+                if detect_spread:
+                    logical_manifest = proj_dir / "logical_pages.json"
+                    logical_pdf = proj_dir / "logical.pdf"
+                    skip_spread = (
+                        skip_prepare
+                        and logical_manifest.is_file()
+                        and logical_pdf.is_file()
+                        and logical_manifest.stat().st_mtime >= report_path.stat().st_mtime
+                    )
+                    if skip_spread:
+                        job.setdefault("logs", []).append("[跳过] 已完成双页检测与逻辑页清单（复用 logical_pages.json）")
+                        job["stage"] = "双页检测与切分"
+                        job["progress"] = 25
+                        job["message"] = "已复用上次双页检测结果…"
+                        _save_job(job)
+                    else:
+                        _run_step(job, root, env,
+                                  ["app.cli", "spread", "--project", str(proj_dir), "--json"],
+                                  "双页检测与切分", 18, 25)
                 parse_args = ["app.cli", "parse", "--project", str(proj_dir), "--resume", "--json"]
                 if no_mineru:
                     parse_args.append("--no-mineru")
@@ -766,9 +832,10 @@ def start_job(
     title: str = "",
     mode: str = "auto",
     ocr_model: str = "PP-OCRv6_medium",
-    dpi: int = 400,
+    dpi: int = 250,
     image_profile: str = "old_book",
     detect_spread: bool = True,
+    use_mineru: bool = False,
     preserve_pdf_layout: bool = False,
     ai_correct: bool = False,
     ai_notes: bool = False,
@@ -818,9 +885,10 @@ def start_job(
         "options": {
             "mode": resolved_mode,
             "ocr_model": str(ocr_model or "PP-OCRv6_medium"),
-            "dpi": int(dpi or 400),
+            "dpi": int(dpi or 250),
             "image_profile": str(image_profile or "old_book"),
             "detect_spread": bool(detect_spread),
+            "use_mineru": bool(use_mineru),
             "preserve_pdf_layout": bool(preserve_pdf_layout),
             "ai_correct": bool(ai_correct),
             "ai_notes": bool(ai_notes),

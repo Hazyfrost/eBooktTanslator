@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any, Callable
 
 from . import footnotes, glossary, languages, rules, speed, store
+from . import ai_review_safety as safety
 from .manuscript import MARKER_RE
 
 SYSTEM = """你是专业书籍的审校编辑。你会收到一本书若干段落的原文与当前译文。
@@ -31,7 +32,49 @@ SYSTEM = """你是专业书籍的审校编辑。你会收到一本书若干段�
 {"issues":[{"unit_id":"...","type":"logic|contradiction|reference|negation|term|typo|omission|other","severity":"high|medium|low","confidence":"high|medium|low","quote":"原文或译文中的短引文","problem":"问题说明","suggestion":"具体修改建议","replacement":"该段修改后的完整译文"}]}
 replacement 必须是该 unit 的完整译文，不是只给一��意见；若该 unit 的原文/译文带有 `⟦数字⟧` 槽位标记，replacement 必须按原顺序完整保留全部 `⟦数字⟧` 标记；如果无法给出完整译文则留空。
 confidence 表示你对“这条问题和 replacement 正确”的把握：只有证据明确、可直接替换时才用 high；需要判断或可能改变作者原意时用 medium/low。
-没有发现问题时输出 {"issues":[]}。每条引文必须是输入中真实出现的文字。"""
+没有发现问题时输出 {"issues":[]}。每条引文必须是输入中真实出现的文字。
+严禁输出「无需修改」「译文准确」「无明显问题」「保持原样」之类的占位或确认性问题：如果某一段没有明确错误，就不要为该段输出任何 issue。只有当你能给出与当前译文不同的、具体的完整 replacement 时才允许报告该问题。"""
+
+_NOOP_PATTERNS = [
+    re.compile(r"(?:无需|不需|不需要|不用|不必|无须|没必要)(?:再|做|进行)?(?:修改|改动|更改|调整|变动|修正|润色)"),
+    re.compile(r"(?:保持|维持)(?:原样|不变|原译|现状)"),
+    re.compile(r"(?:译文|翻译)(?:已)?(?:准确|正确|恰当|通顺|无误|没问题|没有问题|良好|无明显问题)"),
+    re.compile(r"(?:没有|无|未发现|不存在)(?:明显)?(?:错误|问题|需要修改)"),
+    re.compile(r"可不(?:做|予)?修改|无问题|无需处理|无误"),
+    re.compile(r"\bno\s+(?:changes?|modifications?|edits?|revisions?)\s+(?:needed|required|necessary)\b", re.I),
+    re.compile(r"\b(?:looks\s+good|keep\s+as\s+is|no\s+issues?\s+found)\b", re.I),
+    re.compile(r"\btranslation\s+is\s+(?:accurate|correct)\b", re.I),
+]
+
+_REAL_CHANGE_MARKERS = (
+    "并非无需", "不是无需", "仍需修改", "仍需要修改", "需要修改", "建议修改",
+    "建议改为", "应改为", "应修改", "改成", "改为", "替换为", "漏译", "误译",
+    "错别字", "语病", "多译", "标点错误", "数字错误", "术语不一致", "指代错误",
+    "逻辑错误", "自相矛盾", "->", "→",
+)
+
+
+def _is_noop_issue(problem: str, suggestion: str, replacement: str,
+                   translation: str) -> bool:
+    """True when an issue is a pure "no change needed" placeholder.
+
+    Never filters a row that carries a concrete replacement different from the
+    current translation (Rule A), and never filters explicit real-change
+    wording (Rule B guard).
+    """
+    p = str(problem or "").strip()
+    s = str(suggestion or "").strip()
+    rep = str(replacement or "").strip()
+    tr = str(translation or "").strip()
+    if rep:
+        return rep == tr
+    text = f"{p} {s}"
+    if any(marker in text for marker in _REAL_CHANGE_MARKERS):
+        return False
+    for pattern in _NOOP_PATTERNS:
+        if pattern.search(text):
+            return True
+    return False
 
 _ISSUE_TYPES = {"logic", "contradiction", "reference", "negation", "term",
                 "typo", "omission", "other"}
@@ -42,11 +85,114 @@ _REVIEW_LOCK = threading.Lock()
 _RECONCILED: set[str] = set()
 
 
+def _load_name_policy(book_id: str) -> tuple[set[str], str]:
+    """Read project names.json once: (locked keep-original names, prompt text)."""
+    locked: set[str] = set()
+    lines: list[str] = []
+    try:
+        data = store.read_json(store.p_names(book_id), {})
+    except Exception:
+        data = {}
+    entries = data.get("names") if isinstance(data, dict) else data
+    if isinstance(entries, dict):
+        entries = list(entries.values())
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            keep = bool(entry.get("keep_original") or entry.get("keep"))
+            src = str(entry.get("source") or entry.get("name") or "").strip()
+            tgt = str(entry.get("target") or entry.get("translation") or "").strip()
+            if keep and src:
+                locked.add(src)
+                if tgt:
+                    locked.add(tgt)
+            if src and tgt:
+                lines.append(f"{src} -> {tgt}")
+    text = ""
+    if lines:
+        text = "【本批已锁定人名译法（只读参考）】\n" + "\n".join(lines[:80])
+    return locked, text
+
+
 def _path(book_id: str):
     return store.project_dir(book_id) / "ai_review.json"
 
 
-def public(book_id: str) -> dict[str, Any]:
+def _pending_path(book_id: str):
+    """Contract v2 §2.1: tiny file holding ONLY the pending queue."""
+    return store.project_dir(book_id) / "ai_review_pending.json"
+
+
+# Lightweight issue-status cache: {(book_id, mtime_ns, size): {issue_id: resolved}}
+_STATUS_CACHE: dict[tuple[str, int, int], dict[str, bool]] = {}
+_STATUS_CACHE_LOCK = threading.Lock()
+
+
+def _review_stat(book_id: str) -> tuple[int, int]:
+    try:
+        st = _path(book_id).stat()
+        return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return 0, 0
+
+
+def _issue_status_map(book_id: str) -> dict[str, bool]:
+    """Return {issue_id: resolved} without re-parsing ai_review.json on hits."""
+    mtime_ns, size = _review_stat(book_id)
+    key = (book_id, mtime_ns, size)
+    with _STATUS_CACHE_LOCK:
+        cached = _STATUS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    data = store.read_json(_path(book_id), {})
+    issues = data.get("issues") if isinstance(data, dict) else None
+    status: dict[str, bool] = {}
+    if isinstance(issues, list):
+        for issue in issues:
+            if not isinstance(issue, dict):
+                continue
+            iid = str(issue.get("id") or "")
+            if iid:
+                status[iid] = bool(issue.get("resolved"))
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE[key] = status
+    return status
+
+
+def _invalidate_status_cache(book_id: str) -> None:
+    with _STATUS_CACHE_LOCK:
+        for key in [k for k in _STATUS_CACHE if k[0] == book_id]:
+            _STATUS_CACHE.pop(key, None)
+
+
+def _read_pending_raw(book_id: str) -> list[dict[str, Any]]:
+    """Read pending queue from the tiny file, migrating legacy data once."""
+    ppath = _pending_path(book_id)
+    if ppath.exists():
+        raw = store.read_json(ppath, [])
+        if isinstance(raw, dict):
+            raw = raw.get("pending_queue")
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, dict)]
+        return []
+    # Seamless one-time migration from legacy ai_review.json["pending_queue"].
+    data = store.read_json(_path(book_id), {})
+    legacy = data.get("pending_queue") if isinstance(data, dict) else None
+    queue = [x for x in legacy if isinstance(x, dict)] if isinstance(legacy, list) else []
+    if ppath.parent.exists():
+        try:
+            store.save_json(ppath, queue)
+        except Exception:
+            pass
+    return queue
+
+
+def _write_pending_raw(book_id: str, queue: list[dict[str, Any]]) -> None:
+    store.save_json(_pending_path(book_id), queue)
+
+
+def public(book_id: str, include_resolved: bool = True) -> dict[str, Any]:
     data = store.read_json(_path(book_id), {})
     if not isinstance(data, dict):
         data = {}
@@ -107,10 +253,54 @@ def public(book_id: str) -> dict[str, Any]:
             if not q or "尚未翻译" in q or "无译文" in q:
                 issue["quote"] = str(issue["original"])[:1000]
                 changed = True
+    # Contract v1 §1.3: drop legacy unresolved no-op placeholders, keep
+    # anything the user already resolved.
+    kept: list[Any] = []
+    for issue in issues:
+        if not isinstance(issue, dict):
+            kept.append(issue)
+            continue
+        if (not issue.get("resolved")) and _is_noop_issue(
+                str(issue.get("problem") or ""),
+                str(issue.get("suggestion") or ""),
+                str(issue.get("replacement") or ""),
+                str(issue.get("translation") or "")):
+            changed = True
+            continue
+        kept.append(issue)
+    if len(kept) != len(issues):
+        issues = kept
+        data["issues"] = issues
+    # Contract v2 §2.1: pending_queue lives in the tiny ai_review_pending.json
+    # (with one-time migration from legacy ai_review.json["pending_queue"]).
+    raw_queue = _read_pending_raw(book_id)
+    queue: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    live_ids = {str(x.get("id") or "") for x in issues
+                if isinstance(x, dict) and not x.get("resolved")}
+    for entry in raw_queue:
+        if not isinstance(entry, dict):
+            continue
+        iid = str(entry.get("issue_id") or "").strip()
+        if not iid or iid in seen_ids or iid not in live_ids:
+            continue
+        seen_ids.add(iid)
+        mode = str(entry.get("mode") or "adopt")
+        if mode not in ("adopt", "manual"):
+            mode = "adopt"
+        queue.append({"issue_id": iid,
+                      "text": str(entry.get("text") or ""),
+                      "mode": mode,
+                      "queued_at": str(entry.get("queued_at") or "")})
+    data["pending_queue"] = queue
+    # Keep legacy field in sync ONLY if it already exists (100% backward compat).
+    if "pending_queue" in data and data.get("pending_queue") != queue:
+        data["pending_queue"] = queue
+        changed = True
     if changed:
         data["issues"] = issues
         with _REVIEW_LOCK:
-            store.save_json(_path(book_id), data)
+            store.save_json(_path(book_id), data, compact=True)
     # Once per process, archive issues whose paragraph has actually changed
     # since the review snapshot (manual edit/adoption made while review ran).
     if (data["state"] != "running" and issues and book_id not in _RECONCILED):
@@ -136,9 +326,94 @@ def public(book_id: str) -> dict[str, Any]:
                     touched = True
             if touched:
                 data["issues"] = issues
+                _prune_pending_queue(data)
                 with _REVIEW_LOCK:
-                    store.save_json(_path(book_id), data)
+                    store.save_json(_path(book_id), data, compact=True)
+    # Contract v3 §2.2: dynamic auto_acceptable / block_reason per issue.
+    try:
+        _ms_pub = store.load_manuscript(book_id)
+        _tgt_pub = _resolve_target_lang(_ms_pub)
+    except Exception:
+        _ms_pub = None
+        _tgt_pub = languages.DEFAULT_TARGET
+    _locked_pub, _ = _load_name_policy(book_id)
+    for issue in data.get("issues") or []:
+        if not isinstance(issue, dict) or issue.get("resolved"):
+            continue
+        _unit = _ms_pub.unit(str(issue.get("unit_id") or "")) if _ms_pub else None
+        _src = str(issue.get("original") or (_unit.source_plain() if _unit else ""))
+        _cur = str(issue.get("translation") or (_unit.translation_plain() if _unit else ""))
+        _slots = {s.index for s in _unit.slots} if _unit is not None else None
+        _ok, _reason = safety.evaluate_auto_accept(
+            issue, source=_src, current_tr=_cur, target_lang=_tgt_pub,
+            expected_slot_indices=_slots, locked_keep_names=_locked_pub)
+        issue["auto_acceptable"] = _ok
+        issue["block_reason"] = _reason
+        issue["reliable"] = _ok
+    # Contract v2 §2.1: always expose counts; optionally drop resolved issues.
+    all_issues = [x for x in (data.get("issues") or []) if isinstance(x, dict)]
+    resolved_count = sum(1 for x in all_issues if x.get("resolved"))
+    unresolved_count = len(all_issues) - resolved_count
+    data["resolved_count"] = resolved_count
+    data["unresolved_count"] = unresolved_count
+    data["total_issues"] = len(all_issues)
+    data["auto_acceptable_count"] = sum(
+        1 for x in all_issues if not x.get("resolved") and x.get("auto_acceptable"))
+    data["high_missing_count"] = sum(
+        1 for x in all_issues if not x.get("resolved")
+        and str(x.get("confidence") or "").lower() == "high"
+        and str(x.get("type") or "").lower() in safety.AUTO_SAFE_TYPES
+        and not str(x.get("replacement") or "").strip())
+    if not include_resolved:
+        data["issues"] = [x for x in all_issues if not x.get("resolved")]
     return data
+
+
+def resolved_issues_page(book_id: str, offset: int = 0,
+                         limit: int = 50) -> dict[str, Any]:
+    """Contract v2 §2.1: paginated view over resolved issues only."""
+    data = store.read_json(_path(book_id), {})
+    issues = data.get("issues") if isinstance(data, dict) else None
+    resolved = [x for x in (issues or [])
+                if isinstance(x, dict) and x.get("resolved")]
+    total = len(resolved)
+    try:
+        off = max(0, int(offset))
+    except (TypeError, ValueError):
+        off = 0
+    try:
+        lim = max(1, int(limit))
+    except (TypeError, ValueError):
+        lim = 50
+    items = resolved[off:off + lim]
+    return {"ok": True, "items": items, "offset": off, "limit": lim,
+            "total": total, "has_more": off + len(items) < total}
+
+
+def _prune_pending_queue(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return/assign a clean FIFO queue referencing only live unresolved issues."""
+    issues = [x for x in (data.get("issues") or []) if isinstance(x, dict)]
+    live_ids = {str(x.get("id") or "") for x in issues if not x.get("resolved")}
+    queue: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    raw_queue = data.get("pending_queue")
+    if isinstance(raw_queue, list):
+        for entry in raw_queue:
+            if not isinstance(entry, dict):
+                continue
+            iid = str(entry.get("issue_id") or "").strip()
+            if not iid or iid in seen or iid not in live_ids:
+                continue
+            seen.add(iid)
+            mode = str(entry.get("mode") or "adopt")
+            if mode not in ("adopt", "manual"):
+                mode = "adopt"
+            queue.append({"issue_id": iid,
+                          "text": str(entry.get("text") or ""),
+                          "mode": mode,
+                          "queued_at": str(entry.get("queued_at") or "")})
+    data["pending_queue"] = queue
+    return queue
 
 
 def _chunks(units: list[Any], max_chars: int = 30000, max_units: int = 40):
@@ -188,13 +463,18 @@ def _system_prompt(target_lang: str = "zh-Hans") -> str:
 def _prompt(book_id: str, units: list[Any], part: int, parts: int,
             glossary_text: str = "",
             prev_context: list[Any] | None = None,
-            target_lang: str = "zh-Hans") -> str:
+            target_lang: str = "zh-Hans",
+            names_prompt_text: str = "") -> str:
     tp = languages.target_profile(target_lang)
     lines = [f"以下为全书第 {part}/{parts} 批。请逐段审阅。",
              f"Target output language: {tp['native_name']} ({tp['bcp47']})"]
     if glossary_text:
         lines.append("【本批适用的全书锁定术语（只读参考；若译文未采用对应锁定译名请报告 term 问题）】\n"
                      + glossary_text)
+    lines.append("【人名规则】未查到权威译名、标为原样保留的拉丁人名必须保持原名，严禁报 omission/term 要求音译；"
+                 "原文不同称谓（如 Bonaparte 与 Napoléon）严禁强行统一替换。")
+    if names_prompt_text:
+        lines.append(names_prompt_text)
     if prev_context:
         lines.append("<CONTEXT_ONLY>")
         for cu in prev_context[-2:]:
@@ -265,6 +545,11 @@ def _clean_issues(raw: Any, units_by_id: dict[str, Any]) -> list[dict[str, str]]
         suggestion = str(row.get("suggestion") or "").strip()[:500]
         if not problem or (unit_id and unit_id not in units_by_id):
             continue
+        unit = units_by_id.get(unit_id)
+        _tr = (str(unit.translation_plain()) if unit else "")
+        if _is_noop_issue(problem, suggestion,
+                          str(row.get("replacement") or "").strip(), _tr):
+            continue
         key = (unit_id, problem, quote)
         if key in seen:
             continue
@@ -278,15 +563,21 @@ def _clean_issues(raw: Any, units_by_id: dict[str, Any]) -> list[dict[str, str]]
         if (issue_type == "omission" and not translation
                 and (not quote or "尚未翻译" in quote or "无译文" in quote)):
             quote = original[:1000]
+        _auto_ok, _block = safety.evaluate_auto_accept(
+            {"type": issue_type, "confidence": confidence or _confidence(
+                issue_type, str(row.get("replacement") or "").strip()),
+             "replacement": str(row.get("replacement") or "").strip(),
+             "problem": problem, "suggestion": suggestion},
+            source=original, current_tr=translation)
         out.append({
             "id": issue_id,
             "unit_id": unit_id, "type": issue_type, "severity": severity,
             "quote": quote, "problem": problem, "suggestion": suggestion,
             "confidence": confidence or _confidence(
                 issue_type, str(row.get("replacement") or "").strip()),
-            "reliable": _reliable(
-                issue_type, str(row.get("replacement") or "").strip(),
-                confidence or _confidence(issue_type, str(row.get("replacement") or "").strip())),
+            "reliable": _auto_ok,
+            "auto_acceptable": _auto_ok,
+            "block_reason": _block,
             "replacement": str(row.get("replacement") or "").strip()[:4000],
             "original": original,
             "translation": translation,
@@ -314,7 +605,18 @@ def _save_review(book_id: str, result: dict[str, Any]) -> None:
         for old in old_issues:
             if old.get("resolved") and str(old.get("id") or "") not in result_ids:
                 issues.append(old)
-        store.save_json(_path(book_id), result)
+        # Contract v1 §1.3: a background review save must never wipe queued
+        # items the user added while the worker was running.
+        # Contract v2 §2.1: prefer the tiny pending file; keep legacy field if
+        # it already exists in ai_review.json (verify_ai_review_queue.py relies
+        # on this exact behavior).
+        if isinstance(current.get("pending_queue"), list):
+            cur_pending = [x for x in current["pending_queue"] if isinstance(x, dict)]
+            result["pending_queue"] = cur_pending
+            if cur_pending:
+                _write_pending_raw(book_id, cur_pending)
+        store.save_json(_path(book_id), result, compact=True)
+        _invalidate_status_cache(book_id)
 
 
 def _work(book_id: str, event: threading.Event, resume: bool = False) -> None:
@@ -365,6 +667,7 @@ def _work(book_id: str, event: threading.Event, resume: bool = False) -> None:
         result["chunk_cache"] = chunk_cache
         result["cache_hits"] = 0
         all_terms = list(getattr(pipe, "items", []) or [])
+        _locked_names, _names_text = _load_name_policy(book_id)
         src_lang = getattr(pipe.ms, "source_language", "en")
         _save_review(book_id, result)
         def review_one(index: int):
@@ -387,7 +690,8 @@ def _work(book_id: str, event: threading.Event, resume: bool = False) -> None:
                     _system_prompt(target_lang),
                     _prompt(book_id, chunk, index, total,
                             glossary_text=g_text, prev_context=prev_ctx,
-                            target_lang=target_lang),
+                            target_lang=target_lang,
+                            names_prompt_text=_names_text),
                     "review",
                     timeout=150)
                 with rec_lock:
@@ -643,38 +947,48 @@ def apply_issue(book_id: str, issue_id: str, text: str,
                   "resolved_at": datetime.now().isoformat(timespec="seconds")})
     data["issues"] = issues
     with _REVIEW_LOCK:
-        store.save_json(_path(book_id), data)
+        store.save_json(_path(book_id), data, compact=True)
     return {"ok": True, "issue": issue, "unit_id": unit_id,
             "translation": unit.translation_plain()}
 
 
-def apply_issue_batch(book_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+def apply_issue_batch(book_id: str, items: list[dict[str, Any]],
+                      generate_missing: bool = False,
+                      snapshot: bool = True,
+                      ms: Any = None,
+                      fast_io: bool = False,
+                      strict_safety: bool = True) -> dict[str, Any]:
     """Apply many pre-approved replacements with a single manuscript load/save.
 
-    The one-click "auto accept reliable suggestions" flow used to call
-    :func:`apply_issue` once per issue, which re-parsed and re-serialised the
-    entire manuscript every time (O(N × book size)). On mobile this cost several
-    seconds per item. This variant loads the manuscript and settings once,
-    applies every replacement in memory, then saves once.
+    Contract v3 §2.2: optional cached ``ms``, safety-gated adopt, batched light
+    revision for missing replacements, and delta-snapshot fast I/O path.
     """
     if not store.p_manuscript(book_id).exists():
         raise ValueError("项目不存在")
-    ms = store.load_manuscript(book_id)
+    if ms is None:
+        ms = store.load_manuscript(book_id)
     try:
         settings = store.load_settings(book_id)
     except Exception:
         settings = None
     _tgt = _resolve_target_lang(ms, settings)
+    locked_keep, _ = _load_name_policy(book_id)
 
     data = store.read_json(_path(book_id), {})
     if not isinstance(data, dict):
         data = {}
-    issues = list(data.get("issues") or [])
-    by_id = {str(x.get("id") or ""): x for x in issues if isinstance(x, dict)}
+    issues = [x for x in (data.get("issues") or []) if isinstance(x, dict)]
+    by_id = {str(x.get("id") or ""): x for x in issues}
 
     applied: list[str] = []
+    applied_meta: dict[str, dict[str, str]] = {}
     failed: list[dict[str, str]] = []
-    for item in items:
+    updated_units: list[dict[str, str]] = []
+    mutated: list[Any] = []
+    pending: list[tuple[dict[str, Any], Any, str, str, bool]] = []
+    needs_gen: list[tuple[dict[str, Any], Any, str, bool]] = []
+
+    for item in items or []:
         if not isinstance(item, dict):
             continue
         issue_id = str(item.get("issue_id") or "")
@@ -689,39 +1003,214 @@ def apply_issue_batch(book_id: str, items: list[dict[str, Any]]) -> dict[str, An
         if unit is None:
             failed.append({"issue_id": issue_id, "error": "找不到对应段落"})
             continue
-        replacement = str(item.get("text") or "").strip()
-        if not replacement:
-            # Reliable issues always carry a replacement. Do not pay for an LLM
-            # round-trip here; surface it so the caller can use manual edit.
-            failed.append({"issue_id": issue_id, "error": "缺少替换译文，请使用人工修改"})
-            continue
         mode = str(item.get("mode") or "adopt")
+        if mode not in ("adopt", "manual"):
+            mode = "adopt"
+        item_strict = bool(item.get("strict_safety", strict_safety))
+        replacement = (str(item.get("text") or "").strip()
+                       or str(issue.get("replacement") or "").strip())
+        if not replacement:
+            if generate_missing and mode == "adopt":
+                needs_gen.append((issue, unit, mode, item_strict))
+            else:
+                failed.append({"issue_id": issue_id,
+                               "error": "缺少替换译文，请使用人工修改"})
+            continue
+        pending.append((issue, unit, mode, replacement, item_strict))
+
+    if needs_gen:
+        from .pipeline import Pipeline
+
+        pipe = Pipeline(book_id)
+        gen_items = []
+        for issue, unit, mode, _strict in needs_gen:
+            gen_items.append({
+                "issue_id": str(issue.get("id") or ""),
+                "source": str(unit.source_plain() or ""),
+                "current_translation": str(unit.translation_plain() or ""),
+                "problem": str(issue.get("problem") or ""),
+                "suggestion": str(issue.get("suggestion") or ""),
+            })
+        try:
+            revised = safety.batch_revise_missing(pipe.adapter, gen_items, _tgt)
+        except Exception:
+            revised = {}
+        if not isinstance(revised, dict):
+            revised = {}
+        fallback: list[tuple[dict[str, Any], Any, str, bool]] = []
+        for issue, unit, mode, strict_safety in needs_gen:
+            iid = str(issue.get("id") or "")
+            text = str(revised.get(iid) or "").strip()
+            if text:
+                pending.append((issue, unit, mode, text, strict_safety))
+            else:
+                fallback.append((issue, unit, mode, strict_safety))
+
+        def _gen(entry: tuple[dict[str, Any], Any, str, bool]) -> tuple[dict[str, Any], Any, str, str, bool]:
+            issue, unit, mode, strict_safety = entry
+            instruction = (
+                "请根据以下审阅问题直接重译这一段，只输出修改后的完整译文，"
+                "不要解释，不要加引号。\n问题：" + str(issue.get("problem") or "") +
+                "\n建议：" + str(issue.get("suggestion") or ""))
+            return issue, unit, mode, str(pipe.translate_unit(unit, instruction) or "").strip(), strict_safety
+
+        if fallback:
+            workers = max(1, min(4, len(fallback)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_gen, entry) for entry in fallback]
+                for future in as_completed(futures):
+                    try:
+                        issue, unit, mode, text, strict_safety = future.result()
+                    except Exception as exc:
+                        failed.append({"issue_id": "", "error": str(exc)[:200] or "生成失败"})
+                        continue
+                    if not text:
+                        failed.append({"issue_id": str(issue.get("id") or ""),
+                                       "error": "AI 没有给出可用的替换译文，请使用人工修改"})
+                        continue
+                    pending.append((issue, unit, mode, text, strict_safety))
+
+    seen_units: set[int] = set()
+    units_before: dict[str, dict[str, Any]] = {}
+    for issue, unit, mode, replacement, strict_safety in pending:
+        issue_id = str(issue.get("id") or "")
+        _src_text = str(unit.source_plain() or "").strip()
+        _cur_tr = str(unit.translation_plain() or "").strip()
         if mode == "adopt":
-            _src_text = str(unit.source_plain() or "").strip()
-            if not languages.detect_script_match(replacement, _tgt):
-                failed.append({"issue_id": issue_id, "error": "替换译文与目标语言不符"})
+            if not str(replacement or "").strip():
+                failed.append({"issue_id": issue_id, "error": "缺少完整替换译文"})
                 continue
-            if _src_text and replacement == _src_text and len(replacement) > 20:
-                failed.append({"issue_id": issue_id, "error": "替换译文与原文相同"})
-                continue
+            if strict_safety:
+                _slots = {s.index for s in unit.slots}
+                _ok, _reason = safety.check_replacement_safety(
+                    issue, source=_src_text, current_tr=_cur_tr,
+                    replacement=replacement, target_lang=_tgt,
+                    expected_slot_indices=_slots, locked_keep_names=locked_keep)
+                if not _ok:
+                    failed.append({"issue_id": issue_id, "error": _reason})
+                    continue
+        if replacement == _cur_tr and mode == "adopt":
+            issue["replacement"] = replacement
+            issue.update({"resolved": True, "resolved_by": "noop",
+                          "resolved_at": datetime.now().isoformat(timespec="seconds")})
+            applied.append(issue_id)
+            applied_meta[issue_id] = {"resolved_by": "noop", "replacement": replacement}
+            continue
+        if id(unit) not in seen_units:
+            seen_units.add(id(unit))
+            units_before[unit.unit_id] = {
+                "translation": unit.translation,
+                "status": unit.status,
+                "downgraded": bool(unit.downgraded),
+                "slots_locked": [bool(s.locked) for s in unit.slots],
+            }
         try:
             _write_plain_translation(unit, replacement)
         except ValueError as exc:
             failed.append({"issue_id": issue_id, "error": str(exc)})
             continue
         issue["replacement"] = replacement
-        issue.update({"resolved": True, "resolved_by": mode,
-                      "resolved_at": datetime.now().isoformat(timespec="seconds")})
         applied.append(issue_id)
+        applied_meta[issue_id] = {"resolved_by": mode, "replacement": replacement}
+        if id(unit) not in {id(u) for u in mutated}:
+            mutated.append(unit)
+        updated_units.append({"unit_id": unit.unit_id,
+                              "translation": unit.translation_plain()})
 
-    if applied:
-        store.save_manuscript(ms)
+    if mutated:
+        if fast_io:
+            if snapshot:
+                store.snapshot_delta(book_id, units_before,
+                                     f"AI review batch: {len(mutated)} items")
+            store.append_units_wal(book_id, mutated)
+            if store.wal_needs_compaction(book_id):
+                store.save_manuscript(ms)
+        else:
+            if snapshot:
+                store.snapshot(ms, f"AI review batch: {len(mutated)} items")
+            store.save_manuscript(ms)
+
+    with _REVIEW_LOCK:
+        latest = store.read_json(_path(book_id), {})
+        if not isinstance(latest, dict):
+            latest = {}
+        latest_issues = [x for x in (latest.get("issues") or []) if isinstance(x, dict)]
+        latest_by_id = {str(x.get("id") or ""): x for x in latest_issues}
+        for issue_id in applied:
+            target = latest_by_id.get(issue_id)
+            if target is None:
+                continue
+            meta = applied_meta.get(issue_id, {})
+            target["replacement"] = meta.get("replacement") or target.get("replacement") or ""
+            target.update({"resolved": True,
+                           "resolved_by": meta.get("resolved_by") or "adopt",
+                           "resolved_at": datetime.now().isoformat(timespec="seconds")})
+        latest["issues"] = latest_issues
+        applied_set = set(applied)
+        tiny_queue = _read_pending_raw(book_id)
+        tiny_queue = [x for x in tiny_queue
+                      if str(x.get("issue_id") or "").strip() not in applied_set]
+        _write_pending_raw(book_id, tiny_queue)
+        if "pending_queue" in latest:
+            latest["pending_queue"] = _prune_pending_queue(latest)
+        store.save_json(_path(book_id), latest, compact=True)
+        _invalidate_status_cache(book_id)
+        pending_out = tiny_queue
+
+    _resolved = sum(1 for x in latest_issues if x.get("resolved"))
+    _unresolved = len(latest_issues) - _resolved
+    _auto = sum(1 for x in latest_issues
+                if not x.get("resolved") and x.get("auto_acceptable"))
+    return {"ok": True, "applied": len(applied), "applied_ids": applied,
+            "updated_units": updated_units, "failed": failed,
+            "pending_queue": pending_out,
+            "resolved_count": _resolved, "unresolved_count": _unresolved,
+            "auto_acceptable_count": _auto}
+
+
+def dismiss_issues(book_id: str, issue_ids: list[str]) -> dict[str, Any]:
+    """Contract v3 §2.2: mark issues dismissed without touching the manuscript."""
+    if not store.p_manuscript(book_id).exists():
+        raise ValueError("项目不存在")
+    drop = {str(x or "").strip() for x in (issue_ids or []) if str(x or "").strip()}
+    dismissed: list[str] = []
+    with _REVIEW_LOCK:
+        data = store.read_json(_path(book_id), {})
+        if not isinstance(data, dict):
+            data = {}
+        issues = [x for x in (data.get("issues") or []) if isinstance(x, dict)]
+        now = datetime.now().isoformat(timespec="seconds")
+        for issue in issues:
+            iid = str(issue.get("id") or "")
+            if iid in drop and not issue.get("resolved"):
+                issue.update({"resolved": True, "resolved_by": "dismiss",
+                              "resolved_at": now})
+                dismissed.append(iid)
         data["issues"] = issues
-        with _REVIEW_LOCK:
-            store.save_json(_path(book_id), data)
+        queue = _read_pending_raw(book_id)
+        queue = [x for x in queue
+                 if str(x.get("issue_id") or "").strip() not in set(dismissed)]
+        _write_pending_raw(book_id, queue)
+        if "pending_queue" in data:
+            data["pending_queue"] = _prune_pending_queue(data)
+        store.save_json(_path(book_id), data, compact=True)
+        _invalidate_status_cache(book_id)
+    resolved = sum(1 for x in issues if x.get("resolved"))
+    unresolved = len(issues) - resolved
+    auto = sum(1 for x in issues if not x.get("resolved") and x.get("auto_acceptable"))
+    return {"ok": True, "dismissed": len(dismissed), "dismissed_ids": dismissed,
+            "resolved_count": resolved, "unresolved_count": unresolved,
+            "auto_acceptable_count": auto, "pending_queue": queue}
 
-    return {"ok": True, "applied": len(applied), "failed": failed,
-            "applied_ids": applied}
+
+def grouped_issues(book_id: str) -> dict[str, Any]:
+    """Contract v3 §2.2: cluster unresolved term/name issues."""
+    data = public(book_id, include_resolved=False)
+    issues = [x for x in (data.get("issues") or []) if isinstance(x, dict)]
+    result = safety.group_unresolved_issues(issues)
+    return {"ok": True, "groups": result.get("groups", []),
+            "total_grouped_issues": result.get("total_grouped_issues", 0),
+            "ungrouped_count": result.get("ungrouped_count", 0)}
 
 
 def snapshot_batch(book_id: str) -> dict[str, Any]:
@@ -745,7 +1234,7 @@ def _begin(book_id: str, resume: bool) -> dict[str, Any]:
         if resume:
             current.update({"state": "running", "message": "继续审阅…",
                             "running": True})
-            store.save_json(_path(book_id), current)
+            store.save_json(_path(book_id), current, compact=True)
         else:
             raw_existing = store.read_json(_path(book_id), {})
             prev_cache = (raw_existing.get("chunk_cache")
@@ -793,5 +1282,87 @@ def terminate(book_id: str) -> dict[str, Any]:
             store.save_json(_path(book_id), {
                 "state": "idle", "done": 0, "total": 0, "message": "",
                 "issues": [], "started_at": "", "finished_at": "",
-            })
+            }, compact=True)
     return public(book_id)
+
+
+# ---------- Contract v1 §2.2: persistent pending queue ----------
+
+def _load_review_unlocked(book_id: str) -> dict[str, Any]:
+    data = store.read_json(_path(book_id), {})
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(data.get("issues"), list):
+        data["issues"] = []
+    return data
+
+
+def _save_queue(book_id: str, data: dict[str, Any]) -> list[dict[str, Any]]:
+    queue = _prune_pending_queue(data)
+    store.save_json(_path(book_id), data, compact=True)
+    return queue
+
+
+def _queue_result(queue: list[dict[str, Any]]) -> dict[str, Any]:
+    return {"ok": True, "pending_queue": queue, "count": len(queue)}
+
+
+def _sync_legacy_queue(book_id: str, queue: list[dict[str, Any]]) -> None:
+    """No-op: ai_review_pending.json is the sole fast queue store (never rewrite huge ai_review.json)."""
+    return
+
+
+def queue_pending_issue(book_id: str, issue_id: str, text: str = "",
+                        mode: str = "adopt") -> dict[str, Any]:
+    if not store.p_manuscript(book_id).exists():
+        raise ValueError("项目不存在")
+    iid = str(issue_id or "").strip()
+    if not iid:
+        raise ValueError("缺少 issue_id")
+    mode = str(mode or "adopt")
+    if mode not in ("adopt", "manual"):
+        mode = "adopt"
+    body = str(text or "")
+    if mode == "manual" and not body.strip():
+        raise ValueError("修改内容不能为空")
+    with _REVIEW_LOCK:
+        status = _issue_status_map(book_id)
+        if iid not in status:
+            raise ValueError("审阅问题不存在或已过期")
+        if status[iid]:
+            raise ValueError("该问题已处理")
+        queue = _read_pending_raw(book_id)
+        queue = [x for x in queue if str(x.get("issue_id") or "") != iid]
+        queue.append({"issue_id": iid, "text": body, "mode": mode,
+                      "queued_at": datetime.now().isoformat(timespec="seconds")})
+        _write_pending_raw(book_id, queue)
+        _sync_legacy_queue(book_id, queue)
+        return _queue_result(queue)
+
+
+def unqueue_pending_issue(book_id: str, issue_id: str) -> dict[str, Any]:
+    if not store.p_manuscript(book_id).exists():
+        raise ValueError("项目不存在")
+    iid = str(issue_id or "").strip()
+    with _REVIEW_LOCK:
+        queue = _read_pending_raw(book_id)
+        queue = [x for x in queue if str(x.get("issue_id") or "") != iid]
+        _write_pending_raw(book_id, queue)
+        _sync_legacy_queue(book_id, queue)
+        return _queue_result(queue)
+
+
+def clear_pending_issues(book_id: str,
+                         issue_ids: list[str] | None = None) -> dict[str, Any]:
+    if not store.p_manuscript(book_id).exists():
+        raise ValueError("项目不存在")
+    with _REVIEW_LOCK:
+        queue = _read_pending_raw(book_id)
+        if issue_ids is None:
+            queue = []
+        else:
+            drop = {str(x or "").strip() for x in issue_ids}
+            queue = [x for x in queue if str(x.get("issue_id") or "") not in drop]
+        _write_pending_raw(book_id, queue)
+        _sync_legacy_queue(book_id, queue)
+        return _queue_result(queue)

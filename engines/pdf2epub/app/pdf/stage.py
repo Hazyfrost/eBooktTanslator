@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+import fitz
 
 from ..image_processing.enhancement import preprocess, save_image
 from ..image_processing.quality import analyze_page_image, load_image
@@ -17,6 +22,10 @@ from .repair import RepairReport, copy_original, ensure_readable_pdf
 
 Progress = Callable[[str, int, int], None]
 Log = Callable[[str], None]
+
+
+def page_dir(base: Path, index: int) -> Path:
+    return base / f"page_{index + 1:04d}"
 
 
 @dataclass
@@ -45,7 +54,7 @@ class PrepareResult:
     info: dict
     repair: RepairReport
     pages: list[PreparedPage] = field(default_factory=list)
-    dpi: int = 400
+    dpi: int = 250
     elapsed_sec: float = 0.0
     report_path: Path | None = None
 
@@ -59,9 +68,70 @@ class PrepareResult:
         }
 
 
+def _load_quality(quality_path: Path) -> dict | None:
+    try:
+        return json.loads(quality_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _reusable_page(project: Path, index: int, dpi: int) -> PreparedPage | None:
+    base = page_dir(project / "pages", index)
+    original = base / "original.png"
+    quality_path = base / "quality.json"
+    thumb = base / "thumb.png"
+    if not (original.exists() and quality_path.exists() and thumb.exists()):
+        return None
+    data = _load_quality(quality_path)
+    if not data:
+        return None
+    rendered_dpi = data.get("dpi_rendered")
+    if rendered_dpi is None:
+        rendered_dpi = data.get("ppi")
+    if rendered_dpi != dpi:
+        return None
+    processed_raw = data.get("processed")
+    processed = Path(processed_raw) if processed_raw else None
+    if processed is not None and not processed.exists():
+        processed = None
+    size_pt = data.get("size_pt") or [0.0, 0.0]
+    try:
+        size_pt_tuple = (float(size_pt[0]), float(size_pt[1]))
+    except (TypeError, ValueError, IndexError):
+        size_pt_tuple = (0.0, 0.0)
+    quality = {k: v for k, v in data.items() if k != "processed"}
+    return PreparedPage(index, original, processed, quality_path, quality,
+                        size_pt_tuple)
+
+
+def _process_page(document: fitz.Document, index: int, project: Path, dpi: int,
+                  preprocess_images: bool, profile: str) -> PreparedPage:
+    rendered: RenderedPage = render_page(document, index, project / "pages", dpi)
+    render_thumbnail(document, index, project / "pages")
+    size_pt = rendered.size_pt
+    quality = analyze_page_image(rendered.path, size_pt=size_pt)
+    processed: Path | None = None
+    if preprocess_images and quality.needs_preprocess:
+        image = load_image(rendered.path)
+        result = preprocess(image, quality, profile=profile)
+        if result.actions:
+            processed = save_image(
+                result.image,
+                rendered.path.parent / "processed.png")
+    quality_path = rendered.path.parent / "quality.json"
+    quality_path.write_text(json.dumps(
+        {**quality.to_dict(),
+         "dpi_rendered": dpi,
+         "processed": str(processed) if processed else None},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+    return PreparedPage(index, rendered.path, processed, quality_path,
+                        quality.to_dict(), rendered.size_pt)
+
+
 def prepare_pdf(source: str | Path, project_dir: str | Path, *,
-                dpi: int = 400, preprocess_images: bool = True,
+                dpi: int = 250, preprocess_images: bool = True,
                 profile: str = "old_book", limit: int | None = None,
+                resume: bool = True,
                 progress: Progress | None = None,
                 log: Log | None = None) -> PrepareResult:
     started = time.monotonic()
@@ -104,32 +174,69 @@ def prepare_pdf(source: str | Path, project_dir: str | Path, *,
         indexes = list(range(len(document)))
         if limit:
             indexes = indexes[:max(1, limit)]
-        pages: list[PreparedPage] = []
         total = len(indexes)
         emit(f"开始渲染 {total} 页，DPI={dpi}")
-        for done, index in enumerate(indexes, 1):
+
+        pages: list[PreparedPage] = []
+        lock = threading.Lock()
+        done_count = 0
+
+        def report_progress() -> None:
+            nonlocal done_count
+            with lock:
+                done_count += 1
+                current = done_count
             if progress:
-                progress("渲染与质量分析", done - 1, total)
-            rendered: RenderedPage = render_page(document, index, project / "pages", dpi)
-            render_thumbnail(document, index, project / "pages")
-            size_pt = rendered.size_pt
-            quality = analyze_page_image(rendered.path, size_pt=size_pt)
-            processed: Path | None = None
-            if preprocess_images and quality.needs_preprocess:
-                image = load_image(rendered.path)
-                result = preprocess(image, quality, profile=profile)
-                if result.actions:
-                    processed = save_image(
-                        result.image,
-                        rendered.path.parent / "processed.png")
-            quality_path = rendered.path.parent / "quality.json"
-            quality_path.write_text(json.dumps(
-                {**quality.to_dict(),
-                 "processed": str(processed) if processed else None},
-                ensure_ascii=False, indent=2), encoding="utf-8")
-            pages.append(PreparedPage(index, rendered.path, processed,
-                                      quality_path, quality.to_dict(),
-                                      rendered.size_pt))
+                progress("渲染与质量分析", current, total)
+
+        if total <= 1:
+            for index in indexes:
+                reused = _reusable_page(project, index, dpi) if resume else None
+                if reused is not None:
+                    pages.append(reused)
+                else:
+                    pages.append(_process_page(document, index, project, dpi,
+                                              preprocess_images, profile))
+                report_progress()
+        else:
+            max_workers = max(1, min(6, os.cpu_count() or 4))
+            local = threading.local()
+            opened: list[fitz.Document] = []
+            opened_lock = threading.Lock()
+
+            def get_document() -> fitz.Document:
+                doc = getattr(local, "document", None)
+                if doc is None:
+                    doc = fitz.open(str(readable))
+                    local.document = doc
+                    with opened_lock:
+                        opened.append(doc)
+                return doc
+
+            def worker(index: int) -> PreparedPage:
+                if resume:
+                    reused = _reusable_page(project, index, dpi)
+                    if reused is not None:
+                        report_progress()
+                        return reused
+                page = _process_page(get_document(), index, project, dpi,
+                                     preprocess_images, profile)
+                report_progress()
+                return page
+
+            try:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    pages = list(pool.map(worker, indexes))
+            finally:
+                with opened_lock:
+                    for doc in opened:
+                        try:
+                            doc.close()
+                        except Exception:
+                            pass
+                    opened.clear()
+
+        pages.sort(key=lambda page: page.pdf_index)
 
     result = PrepareResult(src, project, info.to_dict(), repair, pages=pages,
                            dpi=dpi, elapsed_sec=time.monotonic() - started)

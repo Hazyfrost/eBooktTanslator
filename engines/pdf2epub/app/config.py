@@ -69,8 +69,10 @@ class ParserSection(_Model):
     # 自包含模型目录；存在时以 MINERU_HOME 传给子进程，避免写用户目录。
     home: Path = Path("models/mineru_home")
     tier: Literal["flash", "basic", "standard", "advanced"] = "basic"
-    ocr_mode: Literal["auto", "txt", "ocr"] = "ocr"
+    ocr_mode: Literal["auto", "txt", "ocr"] = "auto"
     timeout_sec: int = Field(default=1800, ge=60)
+    # 无输出且无文件进度超过该秒数即判定卡死并终止（15–600s）。
+    idle_timeout_sec: int = Field(default=90, ge=15, le=600)
     # MinerU's bundled OCR is PP-OCRv6 small/tiny without confidence; it is used
     # for layout only unless this is enabled for a fallback cross-check.
     use_bundled_ocr_as_text: bool = False
@@ -78,7 +80,7 @@ class ParserSection(_Model):
 
 class ImageSection(_Model):
     enabled: bool = True
-    dpi: int = Field(default=400, ge=150, le=600)
+    dpi: int = Field(default=250, ge=150, le=600)
     profile: Literal["light", "old_book", "aggressive"] = "old_book"
     deskew: bool = True
     denoise: bool = True

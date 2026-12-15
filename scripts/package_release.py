@@ -48,8 +48,10 @@ INSTALL_BAT = (
 SKIP_NAMES = {"__pycache__", ".pytest_cache", ".mypy_cache", "node_modules",
               "docs", "AGENTS.md", "HANDOFF.md", "handoff"}
 SKIP_SUFFIX = {".pyc", ".pyo", ".log"}
+PDF2EPUB_SKIP_NAMES = {"ocr-venv", "mineru-venv", ".venv", "venv",
+                       "models", "output", "tmp", "logs"}
 BUILD_ONLY = {
-    "pip", "setuptools", "pkg_resources", "PyInstaller", "pyinstaller",
+    "setuptools", "pkg_resources", "PyInstaller", "pyinstaller",
     "pyinstaller_hooks_contrib", "pyinstaller-hooks-contrib",
     "altgraph", "clr_loader", "pythonnet", "bottle", "wheel",
     "_pyinstaller_hooks_contrib", "pyinstaller_hooks_contrib",
@@ -62,6 +64,14 @@ def ignore(dirname: str, names: list[str]):
         if name in SKIP_NAMES or name in BUILD_ONLY:
             out.add(name)
         elif name.endswith(tuple(SKIP_SUFFIX)):
+            out.add(name)
+    return out
+
+
+def ignore_pdf2epub(dirname: str, names: list[str]):
+    out = ignore(dirname, names)
+    for name in names:
+        if name in PDF2EPUB_SKIP_NAMES:
             out.add(name)
     return out
 
@@ -112,13 +122,11 @@ def main() -> int:
     # Runtime payload
     copy_tree(ROOT / "app", DEST / "app")
     copy_tree(ROOT / "assets", DEST / "assets")
-    copy_tree(ROOT / "native_window", DEST / "native_window")
-    for name in ("data", "lib", "build_host.py", "EbookTranslatorWindow.cs", "README.md"):
-        target = DEST / "native_window" / name
-        if target.is_dir():
-            shutil.rmtree(target, ignore_errors=True)
-        else:
-            target.unlink(missing_ok=True)
+    pdf2epub_src = ROOT / "engines" / "pdf2epub"
+    if pdf2epub_src.is_dir():
+        shutil.copytree(pdf2epub_src, DEST / "engines" / "pdf2epub",
+                        dirs_exist_ok=True, ignore=ignore_pdf2epub)
+    (DEST / "native_window").mkdir(parents=True, exist_ok=True)
     for name in ("EbookTranslatorWindow.exe", "WebView2Loader.dll",
                  "Microsoft.Web.WebView2.Core.dll",
                  "Microsoft.Web.WebView2.WinForms.dll"):

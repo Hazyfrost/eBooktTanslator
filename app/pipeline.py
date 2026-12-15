@@ -2326,7 +2326,8 @@ class Pipeline:
     # ---------- export / re-import ----------
 
     def export(self, filename: str = "", include_image_appendix: bool = True,
-               target_format: str = "", translator_info: str = "") -> dict[str, Any]:
+               target_format: str = "", translator_info: str = "",
+               progress_cb: Callable[[str, str, int], None] | None = None) -> dict[str, Any]:
         fmt = self.ms.source_format or "epub"
         ext = formats.output_extension(self.ms)
         stem = Path(filename).stem if filename else f"{self.ms.title[:40] or 'book'}_zh"
@@ -2348,13 +2349,19 @@ class Pipeline:
         rows = (all_rows if decision == termbook.APPENDIX_KEEP
                 and formats.supports_termbook_appendix(fmt) else [])
 
+        if progress_cb is not None:
+            progress_cb("building", "正在生成电子书文件…", 20)
         path, build_report = formats.build(
             self.ms, out, Path(self.ms.source_epub),
             images=image_records, include_image_appendix=include_image_appendix,
             translator_notes=notes, termbook_rows=rows or None,
             translator_info=translator_info,
         )
+        if progress_cb is not None:
+            progress_cb("verifying", "正在校验电子书结构…", 55)
         verify = formats.verify(path, self.ms)
+        if progress_cb is not None:
+            progress_cb("checking_qa", "正在生成全书质检报告…", 75)
         report = qa.run_checks(self.ms, self.items, build_report, verify,
                                images=image_records,
                                outline_data=outline.load(self.ms.book_id),
@@ -2381,6 +2388,8 @@ class Pipeline:
         requested = str(target_format or "").strip().lower()
         if requested and requested != fmt:
             from . import calibre  # deferred: optional integration
+            if progress_cb is not None:
+                progress_cb("converting", "正在转换目标格式…", 90)
             conv = calibre.convert(path, requested)
             report["download_path"] = str(conv["path"])
             report["download_label"] = str(conv.get("label", requested))
@@ -2415,6 +2424,8 @@ class Pipeline:
                                  " 尚未决定是否保留术语对照表，本次导出未在书末写入；"
                                  "可在「术语对照表」页明确选择保留或不保留。").strip()
         self._calibre_after_export(path, report)
+        if progress_cb is not None:
+            progress_cb("saving", "正在保存报告与缓存…", 95)
         store.save_json(store.p_report(self.ms.book_id), report)
         store.save_manuscript(self.ms)
         return report

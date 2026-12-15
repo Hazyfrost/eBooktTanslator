@@ -105,6 +105,12 @@ def detect_spread(image: np.ndarray, *, min_aspect: float = 1.05,
         return SpreadDetection(False, 0.0, 0.5, width / max(1, height),
                                reasons=["页面过小"])
 
+    aspect = width / max(1, height)
+    if aspect < min(0.85, min_aspect * 0.8):
+        return SpreadDetection(
+            False, 0.0, 0.5, aspect,
+            reasons=[f"竖版单页（宽高比 {aspect:.2f}），跳过双页切分"])
+
     scale = 1200 / width
     gray = cv2.resize(gray_full, (1200, max(1, int(height * scale))))
     h, w = gray.shape
@@ -121,7 +127,8 @@ def detect_spread(image: np.ndarray, *, min_aspect: float = 1.05,
         ink[:, shadow_columns] = 0.0
     profile = _projection(ink)
     total_ink = float(ink.sum())
-    aspect = width / max(1, height)
+    # Compute the full-image horizontal Sobel once; reuse per candidate column.
+    sobel_x = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
 
     candidates: list[GutterCandidate] = []
     lo, hi = int(w * 0.33), int(w * 0.67)
@@ -149,7 +156,7 @@ def detect_spread(image: np.ndarray, *, min_aspect: float = 1.05,
             continue
         balance = min(left_ink, right_ink) / max(left_ink, right_ink)
         shadow = _shadow_score(gray, x, w)
-        edge = float(np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))[:, x].mean()) / 255.0
+        edge = float(sobel_x[:, x].mean()) / 255.0
         score = (W_BALANCE * balance + W_GAP * min(1.0, gap_ratio / 0.02)
                  + W_SHADOW * shadow)
         candidates.append(GutterCandidate(x / w, score, gap_ratio, balance, shadow, edge))

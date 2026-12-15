@@ -218,11 +218,9 @@ def clear_wal(book_id: str) -> None:
         pass
 
 
-def append_unit_wal(book_id: str, unit: Any) -> None:
-    """Append one translated unit's mutable state as a compact JSON line."""
-    path = p_wal(book_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    record = {
+def _wal_record(unit: Any) -> dict[str, Any]:
+    """The mutable per-unit state persisted in the write-ahead log."""
+    return {
         "unit_id": str(getattr(unit, "unit_id", "")),
         "translation": getattr(unit, "translation", None),
         "status": str(getattr(unit, "status", "pending")),
@@ -231,10 +229,45 @@ def append_unit_wal(book_id: str, unit: Any) -> None:
         "annotated_names": list(getattr(unit, "annotated_names", []) or []),
         "slots_locked": [bool(getattr(s, "locked", False)) for s in (getattr(unit, "slots", []) or [])],
     }
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+def append_unit_wal(book_id: str, unit: Any) -> None:
+    """Append one translated unit's mutable state as a compact JSON line."""
+    path = p_wal(book_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(_wal_record(unit), ensure_ascii=False, separators=(",", ":")) + "\n"
     with path.open("a", encoding="utf-8") as f:
         f.write(line)
         f.flush()
+
+
+def append_units_wal(book_id: str, units: list[Any]) -> int:
+    """Append many units' mutable state in a single file open + flush.
+
+    Uses exactly the same compact JSONL record format as ``append_unit_wal``
+    so ``_replay_wal`` treats both identically. Returns the current WAL file
+    size in bytes (0 when nothing was written).
+    """
+    path = p_wal(book_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(_wal_record(unit), ensure_ascii=False, separators=(",", ":")) + "\n"
+             for unit in (units or [])]
+    if lines:
+        with path.open("a", encoding="utf-8") as f:
+            f.write("".join(lines))
+            f.flush()
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def wal_needs_compaction(book_id: str, max_bytes: int = 512_000) -> bool:
+    """True when the WAL has grown past ``max_bytes`` and should be folded in."""
+    try:
+        return p_wal(book_id).stat().st_size > int(max_bytes)
+    except OSError:
+        return False
 
 
 def _replay_wal(ms: Manuscript) -> None:
@@ -279,7 +312,7 @@ def _replay_wal(ms: Manuscript) -> None:
 
 def save_manuscript(ms: Manuscript) -> None:
     ms_dict = ms.to_dict()
-    save_json(p_manuscript(ms.book_id), ms_dict)
+    save_json(p_manuscript(ms.book_id), ms_dict, compact=True)
     clear_wal(ms.book_id)
     # Keep the tiny project-list summary in step with the manuscript so the
     # next startup (and every /api/projects) never parses the full book.
@@ -415,7 +448,8 @@ def snapshot(ms: Manuscript, label: str = "") -> str:
     tb = read_json(p_termbook(ms.book_id), None)
     if tb is not None:
         payload["termbook"] = tb
-    save_json(dest, payload)
+    save_json(dest, payload, compact=True)
+    _prune_history(ms.book_id)
     return dest.name
 
 
@@ -424,17 +458,100 @@ def list_history(book_id: str) -> list[str]:
     return sorted(p.name for p in h.glob("*.json")) if h.exists() else []
 
 
+def _prune_history(book_id: str, keep: int = 15) -> int:
+    """Keep only the newest ``keep`` history files; unlink the rest.
+
+    History entries are either full snapshots (megabytes) or deltas (kilobytes);
+    without pruning a long editing session grows the project folder without
+    bound. Returns the number of files removed.
+    """
+    try:
+        keep = max(1, int(keep))
+    except (TypeError, ValueError):
+        keep = 15
+    h = project_dir(book_id) / "history"
+    if not h.exists():
+        return 0
+    try:
+        files = sorted((p for p in h.glob("*.json") if p.is_file()),
+                       key=lambda p: p.name)
+    except OSError:
+        return 0
+    removed = 0
+    for path in files[:-keep] if len(files) > keep else []:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def snapshot_delta(book_id: str, units_before: dict[str, dict[str, Any]],
+                   label: str = "") -> str:
+    """Write a compact delta rollback point (~2-20 KB) instead of a full snapshot.
+
+    ``units_before`` maps unit_id -> the mutable fields captured before a
+    mutation. ``rollback`` restores exactly those fields onto the current
+    manuscript, so a delta is only valid as the *newest* history entry; once
+    applied it is unlinked so the next rollback steps further back.
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest = project_dir(book_id) / "history" / f"{stamp}.json"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "kind": "delta",
+        "label": label,
+        "units": units_before or {},
+    }
+    save_json(dest, payload, compact=True)
+    _prune_history(book_id)
+    return dest.name
+
+
 def rollback(book_id: str) -> str:
     items = list_history(book_id)
     if not items:
         raise FileNotFoundError("No rollback point available")
-    data = read_json(project_dir(book_id) / "history" / items[-1], {})
+    newest = items[-1]
+    path = project_dir(book_id) / "history" / newest
+    data = read_json(path, {})
+    if isinstance(data, dict) and data.get("kind") == "delta":
+        # Delta rollback: restore only the captured mutable fields onto the
+        # current manuscript, then drop the applied delta so a second rollback
+        # steps further back instead of re-applying the same one.
+        ms = load_manuscript(book_id)
+        units = data.get("units") or {}
+        if isinstance(units, dict):
+            for uid, rec in units.items():
+                if not isinstance(rec, dict):
+                    continue
+                unit = ms.unit(str(uid))
+                if unit is None:
+                    continue
+                if "translation" in rec:
+                    unit.translation = rec.get("translation")
+                if "status" in rec:
+                    unit.status = str(rec.get("status") or unit.status)
+                if "downgraded" in rec:
+                    unit.downgraded = bool(rec.get("downgraded"))
+                locked = rec.get("slots_locked")
+                if isinstance(locked, list) and len(locked) == len(unit.slots):
+                    for slot, flag in zip(unit.slots, locked):
+                        slot.locked = bool(flag)
+        save_manuscript(ms)
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return newest
+    # Legacy full snapshot: unchanged behaviour.
     ms = Manuscript.from_dict(data["manuscript"])
     # save_manuscript refreshes summary.json and the in-memory entry.
     save_manuscript(ms)
     if data.get("termbook") is not None:
         save_json(p_termbook(book_id), data["termbook"])
-    return items[-1]
+    return newest
 
 
 def formats_label(fmt: str) -> str:

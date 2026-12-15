@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +27,10 @@ _TYPE_MAP = {
     "formula": "formula", "equation": "formula", "interline_equation": "formula",
     "reference": "reference", "index": "index", "aside_text": "aside",
 }
+
+_IDLE_TIMEOUT_ENV = "IP2E_PARSER__IDLE_TIMEOUT"
+_TAIL_LIMIT = 4000
+_POLL_INTERVAL = 0.5
 
 
 class MineruError(RuntimeError):
@@ -115,15 +120,78 @@ def parse_middle_json(path: str | Path) -> MineruResult:
     )
 
 
+def _resolve_idle_timeout(default: float) -> float:
+    """Apply ``IP2E_PARSER__IDLE_TIMEOUT`` override, clamped to [15, 600]."""
+    raw = os.environ.get(_IDLE_TIMEOUT_ENV)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(15.0, min(600.0, value))
+
+
+def _snapshot(out: Path) -> tuple[int, int, float]:
+    """Cheap progress fingerprint: (file count, total size, newest mtime)."""
+    count = 0
+    total = 0
+    newest = 0.0
+    try:
+        for entry in out.rglob("*"):
+            try:
+                if not entry.is_file():
+                    continue
+                stat = entry.stat()
+            except OSError:
+                continue
+            count += 1
+            total += stat.st_size
+            if stat.st_mtime > newest:
+                newest = stat.st_mtime
+    except OSError:
+        pass
+    return count, total, newest
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill the whole process tree, best-effort and never raising."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, check=False,
+            )
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), 9)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
 def run_mineru(cli: str | Path, pdf: str | Path, out_dir: str | Path, *,
                tier: str = "basic", ocr_mode: str = "ocr",
                pages: str | None = None, timeout: float = 1800.0,
-               home: str | Path | None = None) -> MineruResult:
+               home: str | Path | None = None,
+               idle_timeout: float = 90.0) -> MineruResult:
     cli_path = Path(cli)
     if not cli_path.is_file():
         raise MineruError(f"MinerU CLI 不存在: {cli_path}")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    idle_timeout = _resolve_idle_timeout(idle_timeout)
     command = [str(cli_path), "parse", str(pdf), "-o", str(out),
                "-f", "middle_json", "--tier", tier, "--ocr-mode", ocr_mode]
     if pages:
@@ -132,17 +200,90 @@ def run_mineru(cli: str | Path, pdf: str | Path, out_dir: str | Path, *,
     if home and Path(home).is_dir():
         # Keep the model cache and its file locks inside the project workspace.
         env["MINERU_HOME"] = str(Path(home))
+
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if os.name == "nt":
+        # New process group so taskkill /T can reach grandchildren.
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
     started = time.monotonic()
+    proc = subprocess.Popen(command, **popen_kwargs)
+
+    tail_parts: list[str] = []
+    tail_size = 0
+    activity = {"last": started}
+    lock = threading.Lock()
+
+    def _reader() -> None:
+        nonlocal tail_size
+        stream = proc.stdout
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.readline()
+                if not chunk:
+                    break
+                with lock:
+                    tail_parts.append(chunk)
+                    tail_size += len(chunk)
+                    while tail_size > _TAIL_LIMIT and tail_parts:
+                        removed = tail_parts.pop(0)
+                        tail_size -= len(removed)
+                    activity["last"] = time.monotonic()
+        except (ValueError, OSError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    reader = threading.Thread(target=_reader, name="mineru-stdout", daemon=True)
+    reader.start()
+
+    last_snapshot = _snapshot(out)
     try:
-        proc = subprocess.run(command, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace",
-                              timeout=timeout, check=False, env=env)
-    except subprocess.TimeoutExpired as exc:
-        raise MineruError(f"MinerU 解析超时（{timeout:.0f}s）") from exc
-    if proc.returncode != 0:
+        while True:
+            if proc.poll() is not None:
+                break
+            now = time.monotonic()
+            current = _snapshot(out)
+            if current != last_snapshot:
+                last_snapshot = current
+                with lock:
+                    activity["last"] = now
+            with lock:
+                last_activity = activity["last"]
+            if now - last_activity >= idle_timeout:
+                _kill_tree(proc)
+                raise MineruError(
+                    f"MinerU 启动或解析无响应（{idle_timeout:.0f}s 无输出与进度），已终止")
+            if now - started >= timeout:
+                _kill_tree(proc)
+                raise MineruError(f"MinerU 解析超时（{timeout:.0f}s）")
+            time.sleep(_POLL_INTERVAL)
+    finally:
+        if proc.poll() is None:
+            _kill_tree(proc)
+        reader.join(timeout=2)
+
+    returncode = proc.returncode
+    if returncode != 0:
+        with lock:
+            tail = "".join(tail_parts).strip()
         raise MineruError(
-            f"MinerU 失败（exit {proc.returncode}）: "
-            f"{(proc.stderr or proc.stdout or '').strip()[-800:]}")
+            f"MinerU 失败（exit {returncode}）: {tail[-800:]}")
+
     candidates = sorted(out.glob("*.json"), key=lambda item: item.stat().st_mtime,
                         reverse=True)
     if not candidates:

@@ -116,13 +116,23 @@ class ScannedUnit:
 
 
 def _element_path(el: Any, root: Any) -> str:
+    """Legacy helper kept for backward compatibility.
+
+    Counts preceding siblings with getprevious() instead of copying the whole
+    parent child list, so it stays O(siblings) rather than O(parent size).
+    """
     parts: list[str] = []
     cur = el
     while cur is not None and cur is not root:
         parent = cur.getparent()
         if parent is None:
             break
-        parts.append(str(list(parent).index(cur)))
+        index = 0
+        prev = cur.getprevious()
+        while prev is not None:
+            index += 1
+            prev = prev.getprevious()
+        parts.append(str(index))
         cur = parent
     return "/".join(reversed(parts))
 
@@ -214,7 +224,7 @@ def scan_document(root: Any) -> list[ScannedUnit]:
         candidates.append(el)
 
     scanned: list[ScannedUnit] = []
-    covered: set[str] = set()
+    covered: set[tuple[int, str]] = set()
 
     def collect(el: Any) -> list[tuple[Any, str]]:
         out: list[tuple[Any, str]] = []
@@ -238,7 +248,7 @@ def scan_document(root: Any) -> list[ScannedUnit]:
     for el in candidates:
         refs = collect(el)
         for node, which in refs:
-            covered.add(_slot_key(node, which, root))
+            covered.add((id(node), which))
         anchors = [n.get("id") for n in [el, *el.iter()]
                    if isinstance(getattr(n, "tag", None), str) and n.get("id")]
         # Footnote containers usually carry the id that noteref points at.
@@ -257,7 +267,7 @@ def scan_document(root: Any) -> list[ScannedUnit]:
             continue
         orphan: list[tuple[Any, str]] = []
         for which in ("text", "tail"):
-            key = _slot_key(el, which, root)
+            key = (id(el), which)
             value = getattr(el, which)
             if key in covered or value is None or value.strip() == "":
                 continue
@@ -268,7 +278,7 @@ def scan_document(root: Any) -> list[ScannedUnit]:
             orphan.append((el, which))
         if orphan:
             for node, which in orphan:
-                covered.add(_slot_key(node, which, root))
+                covered.add((id(node), which))
             anchors = [el.get("id")] if el.get("id") else []
             scanned.append(ScannedUnit(el, orphan, "orphan", anchors))
 
@@ -472,7 +482,7 @@ def parse_epub(path: Path) -> tuple[Manuscript, dict[str, Any]]:
     )
 
     parsed_roots: dict[str, Any] = {}
-    owner_maps: dict[str, dict[str, str]] = {}
+    owner_maps: dict[str, dict[int, str]] = {}
     for idx, (full, _mid, order) in enumerate(xhtml_docs):
         doc_id = f"d{idx:03d}"
         try:
@@ -491,7 +501,7 @@ def parse_epub(path: Path) -> tuple[Manuscript, dict[str, Any]]:
                     break
         scanned = scan_document(root)
         units: list[Unit] = []
-        owner: dict[str, str] = {}
+        owner: dict[int, str] = {}
         for j, s in enumerate(scanned):
             slots = []
             for k, (node, which) in enumerate(s.slots):
@@ -505,7 +515,7 @@ def parse_epub(path: Path) -> tuple[Manuscript, dict[str, Any]]:
             units.append(unit)
             for node in [s.marker_el, *s.marker_el.iter()]:
                 if isinstance(getattr(node, "tag", None), str):
-                    owner[_element_path(node, root)] = unit.unit_id
+                    owner[id(node)] = unit.unit_id
         owner_maps[doc_id] = owner
         ms.documents.append(Document(doc_id=doc_id, path=full,
                                      spine_order=order, title=posixpath.basename(full),
@@ -565,7 +575,7 @@ def parse_epub(path: Path) -> tuple[Manuscript, dict[str, Any]]:
             from_unit_id = ""
             cur: Any = a
             while cur is not None:
-                from_unit_id = owner.get(_element_path(cur, root), "")
+                from_unit_id = owner.get(id(cur), "")
                 if from_unit_id:
                     break
                 cur = cur.getparent()
@@ -793,6 +803,11 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
     alt_map = {str(r.get("path", "")): str(r.get("translation", "")) for r in translated_images}
     opf_dir = posixpath.dirname(ms.opf_path)
     appendix_path = posixpath.join(opf_dir, IMAGE_APPENDIX_NAME) if opf_dir else IMAGE_APPENDIX_NAME
+    # O(1) lookup of the note link that points at a given note unit, built once
+    # instead of scanning ms.note_links for every note unit.
+    note_link_by_unit: dict[str, NoteLink] = {
+        l.note_unit_id: l for l in ms.note_links if l.note_unit_id
+    }
 
     for doc in ms.documents:
         if doc.doc_id == "@opf" or doc.path not in entries:
@@ -813,7 +828,7 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
             if s.kind != "orphan":
                 s.marker_el.set("data-et-unit", unit.unit_id)
             if unit.kind == "note":
-                source_ref = next((l for l in ms.note_links if l.note_unit_id == unit.unit_id), None)
+                source_ref = note_link_by_unit.get(unit.unit_id)
                 from_doc = by_doc.get(source_ref.from_doc_id) if source_ref else None
                 if source_ref and from_doc:
                     rel_href = posixpath.relpath(from_doc.path, start=posixpath.dirname(doc.path) or ".")
@@ -1080,6 +1095,8 @@ def verify_epub(path: Path, ms: Manuscript | None = None) -> dict[str, Any]:
     entries = read_entries(Path(path))
     id_map: dict[str, set[str]] = {}
     doc_paths: set[str] = set()
+    # Parse every XML entry exactly once and reuse the cached roots below.
+    parsed_roots: dict[str, Any] = {}
     for name, data in entries.items():
         if not name.lower().endswith((".xhtml", ".html", ".htm", ".opf", ".ncx")):
             continue
@@ -1087,6 +1104,7 @@ def verify_epub(path: Path, ms: Manuscript | None = None) -> dict[str, Any]:
             root, _ = parse_xml(data)
         except Exception:
             continue
+        parsed_roots[name] = root
         ids = {e.get("id") for e in root.iter() if isinstance(getattr(e, "tag", None), str) and e.get("id")}
         id_map[posixpath.normpath(name)] = ids
         doc_paths.add(posixpath.normpath(name))
@@ -1109,9 +1127,8 @@ def verify_epub(path: Path, ms: Manuscript | None = None) -> dict[str, Any]:
         if "et-outline" in low or low.endswith(("outline.json", "facts.json")):
             result["outline_leak"] = True
         if low.endswith(".ncx"):
-            try:
-                root, _ = parse_xml(entries[name])
-            except Exception:
+            root = parsed_roots.get(name)
+            if root is None:
                 continue
             for nl in root.iter():
                 if local(nl) != "navlabel":
@@ -1128,9 +1145,8 @@ def verify_epub(path: Path, ms: Manuscript | None = None) -> dict[str, Any]:
                     result["toc_labels"] += 1
     for name, data in entries.items():
         if name.lower().endswith((".xhtml", ".html", ".htm")):
-            try:
-                root, _ = parse_xml(data)
-            except Exception:
+            root = parsed_roots.get(name)
+            if root is None:
                 continue
             result["translated_markers"] += sum(1 for e in root.iter() if e.get("data-et-unit"))
             result["translator_notes"] += sum(1 for e in root.iter()

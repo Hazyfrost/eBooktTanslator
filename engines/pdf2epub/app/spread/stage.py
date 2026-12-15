@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -14,7 +17,7 @@ import numpy as np
 import pymupdf as fitz
 
 from ..config import Config
-from .detect import detect_spread
+from .detect import SpreadDetection, detect_spread
 
 Progress = Callable[[str, int, int], None]
 
@@ -101,6 +104,63 @@ def _build_logical_pdf(pages: list[LogicalPage], target: Path) -> None:
         document.close()
 
 
+def _process_page(page: dict[str, Any], cfg: Config,
+                  manual_value: float | str | None) -> dict[str, Any]:
+    """Detect/split a single physical page and return its decision entry."""
+    from .split import split_spread
+
+    source_page = int(page["pdf_index"])          # report 内已为 1-based
+    image_path = Path(page["original"])
+    digest = _sha256(image_path)
+    image = _load_image(image_path)
+    detection = detect_spread(image, min_aspect=cfg.spread.min_aspect,
+                              threshold=cfg.spread.threshold)
+    entry: dict[str, Any] = {"source_pdf_page": source_page,
+                             "image_sha256": digest,
+                             "detection": detection.to_dict(),
+                             "action": "single"}
+    if (source_page == 1 and cfg.spread.skip_first_page
+            and manual_value is None):
+        entry["action"] = "single"
+        entry["skip_reason"] = "first page cover"
+    elif manual_value == "single":
+        entry["action"] = "single"
+        entry["manual"] = "single"
+    elif isinstance(manual_value, (int, float)):
+        detection.is_spread = True
+        detection.gutter_x = float(manual_value)
+        detection.confidence = 1.0
+        entry["manual"] = detection.gutter_x
+    if detection.is_spread and entry.get("skip_reason") != "first page cover":
+        result = split_spread(image_path, image_path.parent, detection,
+                              margin_ratio=cfg.spread.seam_margin_ratio,
+                              deskew=cfg.spread.deskew)
+        entry["split"] = result.to_dict()
+        if result.split:
+            entry["action"] = "split"
+        else:
+            entry["action"] = "kept_single_low_confidence"
+    return entry
+
+
+def _fast_portrait_decision(page: dict[str, Any], cfg: Config) -> dict[str, Any] | None:
+    """Return a single-page decision without decoding the image, or None."""
+    quality = page.get("quality") or {}
+    w_px = int(quality.get("width_px") or 0)
+    h_px = int(quality.get("height_px") or 0)
+    fast_aspect_limit = min(0.85, cfg.spread.min_aspect * 0.8)
+    if w_px >= 40 and h_px >= 40 and (w_px / h_px) < fast_aspect_limit:
+        aspect = w_px / h_px
+        detection = SpreadDetection(
+            False, 0.0, 0.5, aspect,
+            reasons=[f"竖版单页（宽高比 {aspect:.2f}），跳过双页切分"])
+        return {"source_pdf_page": int(page["pdf_index"]),
+                "image_sha256": _sha256(Path(page["original"])),
+                "detection": detection.to_dict(),
+                "action": "single"}
+    return None
+
+
 def split_project(project_dir: str | Path, cfg: Config, *,
                   force: bool = False, manual: dict[int, float | str] | None = None,
                   progress: Progress | None = None) -> SpreadResult:
@@ -124,52 +184,42 @@ def split_project(project_dir: str | Path, cfg: Config, *,
         cached_pages = []
     cached = {item.get("image_sha256"): item for item in cached_pages}
 
-    logical: list[LogicalPage] = []
-    decisions: list[dict[str, Any]] = []
-    from .split import split_spread
-
-    for done, page in enumerate(physical, 1):
-        if progress:
-            progress("双页检测与分割", done - 1, len(physical))
-        source_page = int(page["pdf_index"])          # report 内已为 1-based
-        image_path = Path(page["original"])
-        digest = _sha256(image_path)
-        cached_page = cached.get(digest)
+    # Phase 1: resolve cached / fast-portrait pages; collect the rest for parallel work.
+    decisions: list[dict[str, Any] | None] = [None] * len(physical)
+    pending: list[tuple[int, dict[str, Any], float | str | None]] = []
+    for index, page in enumerate(physical):
+        source_page = int(page["pdf_index"])
         manual_value = manual.get(source_page)
+        cached_page = cached.get(_sha256(Path(page["original"])))
         if cached_page and manual_value is None:
-            decision = cached_page
-        else:
-            image = _load_image(image_path)
-            detection = detect_spread(image, min_aspect=cfg.spread.min_aspect,
-                                      threshold=cfg.spread.threshold)
-            entry: dict[str, Any] = {"source_pdf_page": source_page,
-                                     "image_sha256": digest,
-                                     "detection": detection.to_dict(),
-                                     "action": "single"}
-            if (source_page == 1 and cfg.spread.skip_first_page
-                    and manual_value is None):
-                entry["action"] = "single"
-                entry["skip_reason"] = "first page cover"
-            elif manual_value == "single":
-                entry["action"] = "single"
-                entry["manual"] = "single"
-            elif isinstance(manual_value, (int, float)):
-                detection.is_spread = True
-                detection.gutter_x = float(manual_value)
-                detection.confidence = 1.0
-                entry["manual"] = detection.gutter_x
-            if detection.is_spread and entry.get("skip_reason") != "first page cover":
-                result = split_spread(image_path, image_path.parent, detection,
-                                      margin_ratio=cfg.spread.seam_margin_ratio,
-                                      deskew=cfg.spread.deskew)
-                entry["split"] = result.to_dict()
-                if result.split:
-                    entry["action"] = "split"
-                else:
-                    entry["action"] = "kept_single_low_confidence"
-            cached_pages.append(entry)
-            decision = entry
-        decisions.append(decision)
+            decisions[index] = cached_page
+            continue
+        if manual_value is None:
+            fast = _fast_portrait_decision(page, cfg)
+            if fast is not None:
+                decisions[index] = fast
+                cached_pages.append(fast)
+                continue
+        pending.append((index, page, manual_value))
+
+    # Phase 2: parallelize remaining pages that need detect/split.
+    if pending:
+        workers = max(1, min(6, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [(index, pool.submit(_process_page, page, cfg, manual_value))
+                       for index, page, manual_value in pending]
+            for done, (index, future) in enumerate(futures, 1):
+                if progress:
+                    progress("双页检测与分割", done - 1, len(futures))
+                entry = future.result()
+                decisions[index] = entry
+                cached_pages.append(entry)
+
+    # Phase 3: build logical pages in deterministic physical order.
+    logical: list[LogicalPage] = []
+    for page, decision in zip(physical, decisions):
+        assert decision is not None
+        source_page = int(page["pdf_index"])
         if decision["action"] == "split" and "split" in decision:
             split_info = decision["split"]
             left = Path(split_info["left"])
@@ -195,7 +245,7 @@ def split_project(project_dir: str | Path, cfg: Config, *,
             dpi = int(page["quality"].get("ppi") or 300)
             logical.append(LogicalPage(
                 logical_id=f"L{len(logical) + 1:04d}", source_pdf_page=source_page,
-                image_path=image_path, crop=[0, 0, width_px, height_px],
+                image_path=Path(page["original"]), crop=[0, 0, width_px, height_px],
                 width_px=width_px, height_px=height_px,
                 width_pt=float(size_pt[0]), height_pt=float(size_pt[1]), dpi=dpi,
                 split_confidence=float(decision.get("detection", {}).get("confidence", 0.0)),
@@ -210,12 +260,22 @@ def split_project(project_dir: str | Path, cfg: Config, *,
         {"version": 1, "pages": [page.to_dict() for page in logical]},
         ensure_ascii=False, indent=2), encoding="utf-8")
     logical_pdf = project / "logical.pdf"
-    _build_logical_pdf(logical, logical_pdf)
+
+    spreads_split = sum(1 for decision in decisions if decision["action"] == "split")
+    src_pdf = project / "pdf" / "repaired.pdf"
+    if not src_pdf.is_file():
+        src_pdf = project / "pdf" / "original.pdf"
+    if spreads_split == 0 and len(logical) == len(physical) and src_pdf.is_file():
+        if logical_pdf.exists():
+            logical_pdf.unlink()
+        shutil.copy2(src_pdf, logical_pdf)
+    else:
+        _build_logical_pdf(logical, logical_pdf)
 
     stats = {
         "physical_pages": len(physical),
         "logical_pages": len(logical),
-        "spreads_split": sum(1 for decision in decisions if decision["action"] == "split"),
+        "spreads_split": spreads_split,
         "kept_single": sum(1 for decision in decisions
                            if decision["action"] in ("single", "kept_single_low_confidence")),
         "elapsed_sec": round(time.monotonic() - started, 2),

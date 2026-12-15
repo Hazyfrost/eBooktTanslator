@@ -5,6 +5,11 @@ let AI_BUTTON_PENDING = "";
 let AI_EDIT_INDEX = -1;
 let AI_BATCH_RUNNING = false;
 let AI_REVIEW_FILTER = "manual";
+const AI_QUEUE_AUTO_THRESHOLD = 8;
+const AI_QUEUE_KEEP_LATEST = 3;
+let AI_PENDING_QUEUE = [];
+let AI_FLUSH_RUNNING = false;
+const AI_FLUSHING_IDS = new Set();
 const S = {
   bookId: "", offset: 0, limit: 40, unitId: "", revisionId: "",
   source: { offset: 0, limit: 60, docId: "" }, sourceData: null,
@@ -3148,9 +3153,33 @@ async function convertChineseVariant() {
   }
 }
 
+function renderExportSummary(r) {
+  const t = r.terminology || {}, im = r.images || {};
+  return "<span class='" + (r.ok ? "ok" : "warn") + "'>" + (r.ok ? "结构校验通过" : "存在结构性问题，请查看报告") + "</span>" +
+    "<div class='card'>输出格式 " + esc(r.format_label || S.formatLabel) + "（" + esc(r.export_extension || S.exportExt) + "） · " +
+    "译文 " + r.translated + "/" + r.units + " 单元 · 注释链接 " + r.valid_links + "/" + r.note_links +
+    " · 返回链接 " + r.backlinks + " · 降级 " + (r.downgraded_units || []).length +
+    " · 术语冲突 " + (t.conflicts || []).length + " · 锁定术语未命中 " + (t.locked_violations || []).length +
+    " · 图片已译 " + (im.translated || 0) + "/" + (im.total || 0) +
+    " · 图片附录 " + (im.appendix_written ? "已写入" : "未写入") +
+    "<br/>消耗 token：" + fmtNum((r.usage || {}).tokens_total || 0) +
+    " · 估算费用 $" + ((r.usage || {}).cost_usd_estimate || 0) +
+    "<br/>输出：" + esc(r.export_path) + "</div>" +
+    (r.warning ? "<span class='warn'>" + esc(r.warning) + "</span><br/>" : "") +
+    esc(r.disclaimer || "");
+}
+
+function renderExportProgress(stage, message, percent) {
+  const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+  out("exportOut", "<div class='export-progress-wrap'>" +
+    "<div><span class='et-spinner'></span> " + esc(message || "正在导出…") +
+    " (" + pct + "%)</div>" +
+    "<div class='export-progress-bar'><span style='width:" + pct + "%'></span></div></div>");
+}
+
 async function exportBook() {
   if (!S.bookId) return;
-  out("exportOut", "导出并校验中…");
+  renderExportProgress("building", "正在生成电子书文件…", 10);
   try {
     if ($("exportDir") && $("exportDir").value.trim()) {
       const savedDir = await saveExportLocation(true);
@@ -3165,27 +3194,49 @@ async function exportBook() {
       localStorage.setItem("et.translatorInfo." + S.bookId,
         ($("translatorInfo") && $("translatorInfo").value.trim()) || "");
     } catch (e) {}
-    const r = await post("/api/books/" + encodeURIComponent(S.bookId) + "/export",
-      { filename: $("exportName").value.trim(),
-        include_image_appendix: $("exportAppendix").checked,
-        translator_info: (($("translatorInfo") && $("translatorInfo").value.trim()) || ""),
-        target_format: wanted });
+    const payload = { filename: $("exportName").value.trim(),
+      include_image_appendix: $("exportAppendix").checked,
+      translator_info: (($("translatorInfo") && $("translatorInfo").value.trim()) || ""),
+      target_format: wanted };
+    const base = "/api/books/" + encodeURIComponent(S.bookId);
+    let r = null;
+    let asyncStarted = false;
+    try {
+      const resp = await fetch(base + "/export-async", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload),
+      });
+      if (resp.status === 404 || resp.status === 405) throw new Error("no-async");
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      asyncStarted = true;
+    } catch (e) {
+      asyncStarted = false;
+    }
+    if (asyncStarted) {
+      const deadline = Date.now() + 30 * 60 * 1000;
+      while (Date.now() < deadline) {
+        await new Promise((res) => setTimeout(res, 400));
+        let st = null;
+        try { st = await api(base + "/export-status"); } catch (e) { continue; }
+        const state = String(st.state || "");
+        if (state === "running" || state === "idle") {
+          renderExportProgress(st.stage || "building", st.message || "正在导出…", st.percent || 10);
+          continue;
+        }
+        if (state === "error") {
+          out("exportOut", "<span class='warn'>" + esc(st.error || "导出失败") + "</span>");
+          return;
+        }
+        if (state === "done") { r = st.result || {}; break; }
+      }
+      if (!r) { out("exportOut", "<span class='warn'>导出超时，请稍后在报告页查看结果。</span>"); return; }
+    } else {
+      r = await post(base + "/export", payload);
+    }
     $("downloadLink").hidden = false;
     $("downloadLink").textContent = "下载 " + (r.download_label || r.format_label || S.formatLabel);
-    $("downloadLink").href = "/api/books/" + encodeURIComponent(S.bookId) + "/download?t=" + Date.now();
-    const t = r.terminology || {}, im = r.images || {};
-    out("exportOut", "<span class='" + (r.ok ? "ok" : "warn") + "'>" + (r.ok ? "结构校验通过" : "存在结构性问题，请查看报告") + "</span>" +
-      "<div class='card'>输出格式 " + esc(r.format_label || S.formatLabel) + "（" + esc(r.export_extension || S.exportExt) + "） · " +
-      "译文 " + r.translated + "/" + r.units + " 单元 · 注释链接 " + r.valid_links + "/" + r.note_links +
-      " · 返回链接 " + r.backlinks + " · 降级 " + (r.downgraded_units || []).length +
-      " · 术语冲突 " + (t.conflicts || []).length + " · 锁定术语未命中 " + (t.locked_violations || []).length +
-      " · 图片已译 " + (im.translated || 0) + "/" + (im.total || 0) +
-      " · 图片附录 " + (im.appendix_written ? "已写入" : "未写入") +
-      "<br/>消耗 token：" + fmtNum((r.usage || {}).tokens_total || 0) +
-      " · 估算费用 $" + ((r.usage || {}).cost_usd_estimate || 0) +
-      "<br/>输出：" + esc(r.export_path) + "</div>" +
-      (r.warning ? "<span class='warn'>" + esc(r.warning) + "</span><br/>" : "") +
-      esc(r.disclaimer || ""));
+    $("downloadLink").href = base + "/download?t=" + Date.now();
+    out("exportOut", renderExportSummary(r));
     await loadReport();
     if (r.calibre && !(r.calibre.installed) && (r.calibre.targets || []).length)
       out("calibreOut", "<span class='warn'>本机未找到 Calibre，本次未生成额外格式。</span>");
@@ -6909,6 +6960,664 @@ function aiReviewUrl() {
   return "/api/books/" + encodeURIComponent(S.bookId) + "/ai-review";
 }
 
+/* ---------------- AI review pending queue (§3) ---------------- */
+
+function aiPendingUrl() {
+  return aiReviewUrl() + "/pending";
+}
+
+function aiPendingStorageKey() {
+  return "et_ai_pending_" + (S.bookId || "");
+}
+
+function aiDraftKey(issueId) {
+  return "et_ai_draft_" + (S.bookId || "") + "_" + (issueId || "");
+}
+
+function aiReadLocalQueue() {
+  try {
+    const raw = window.localStorage.getItem(aiPendingStorageKey());
+    if (!raw) return [];
+    const list = JSON.parse(raw);
+    return Array.isArray(list) ? list.filter((x) => x && x.issue_id) : [];
+  } catch (e) { return []; }
+}
+
+function aiSaveLocalQueue() {
+  try {
+    window.localStorage.setItem(aiPendingStorageKey(), JSON.stringify(AI_PENDING_QUEUE || []));
+  } catch (e) { /* storage full or unavailable: backend still persists */ }
+}
+
+function aiQueuedEntry(issueId) {
+  return (AI_PENDING_QUEUE || []).find((x) => x && x.issue_id === issueId) || null;
+}
+
+function aiQueueDrop(issueId) {
+  AI_PENDING_QUEUE = (AI_PENDING_QUEUE || []).filter((x) => x && x.issue_id !== issueId);
+  aiSaveLocalQueue();
+}
+
+function aiQueuePush(entry) {
+  AI_PENDING_QUEUE = (AI_PENDING_QUEUE || []).filter(
+    (x) => x && x.issue_id !== entry.issue_id);
+  AI_PENDING_QUEUE.push(entry);
+  aiSaveLocalQueue();
+}
+
+function aiPersistQueueEntry(entry) {
+  if (!S.bookId) return Promise.resolve();
+  return post(aiPendingUrl(), {
+    issue_id: entry.issue_id,
+    text: entry.text || "",
+    mode: entry.mode || "adopt",
+  }).then((res) => {
+    if (res && Array.isArray(res.pending_queue)) {
+      // Keep any locally added entries that the backend has not seen yet.
+      const remote = res.pending_queue;
+      const local = (AI_PENDING_QUEUE || []).filter(
+        (x) => !remote.some((r) => r.issue_id === x.issue_id));
+      AI_PENDING_QUEUE = remote.concat(local);
+      aiSaveLocalQueue();
+      updateAiQueueBar();
+      updateAiQueuedCards();
+    }
+  }).catch((e) => {
+    if ($("aiQueueMsg")) $("aiQueueMsg").textContent = "入队已保存在本地，稍后自动同步：" + e.message;
+  });
+}
+
+function aiDeleteQueueEntry(issueId) {
+  if (!S.bookId) return Promise.resolve();
+  return api(aiPendingUrl() + "/" + encodeURIComponent(issueId), {method: "DELETE"})
+    .catch(() => { /* idempotent */ });
+}
+
+function aiClearQueueRemote() {
+  if (!S.bookId) return Promise.resolve();
+  return post(aiPendingUrl() + "/clear", {}).catch(() => { /* best effort */ });
+}
+
+function aiMaybeAutoFlush() {
+  if (AI_FLUSH_RUNNING) return;
+  if ((AI_PENDING_QUEUE || []).length >= AI_QUEUE_AUTO_THRESHOLD) {
+    flushAiPendingQueue({keepLatest: AI_QUEUE_KEEP_LATEST, auto: true});
+  }
+}
+
+function updateAiQueueBar() {
+  const bar = $("aiQueueBar");
+  if (!bar) return;
+  const n = (AI_PENDING_QUEUE || []).length;
+  bar.hidden = !n && !AI_FLUSH_RUNNING;
+  if ($("aiQueueCount")) $("aiQueueCount").textContent = "待应用 " + n + " 条";
+  const flushBtn = $("btnAiQueueFlush");
+  if (flushBtn) {
+    flushBtn.textContent = "立即应用全部 (" + n + ")";
+    flushBtn.disabled = AI_FLUSH_RUNNING || !n;
+  }
+  const clearBtn = $("btnAiQueueClear");
+  if (clearBtn) clearBtn.disabled = AI_FLUSH_RUNNING || !n;
+  const spinner = $("aiQueueSpinner");
+  if (spinner) spinner.hidden = !AI_FLUSH_RUNNING;
+  const hint = $("aiQueueHint");
+  if (hint) {
+    hint.textContent = AI_FLUSH_RUNNING
+      ? "正在应用…最新 " + AI_QUEUE_KEEP_LATEST + " 条保留，可继续点击撤销"
+      : "点「采纳建议」即入队；满 " + AI_QUEUE_AUTO_THRESHOLD + " 条自动应用最早的 " +
+        (AI_QUEUE_AUTO_THRESHOLD - AI_QUEUE_KEEP_LATEST) + " 条，保留最新 " +
+        AI_QUEUE_KEEP_LATEST + " 条可撤销";
+  }
+}
+
+function updateAiQueuedCards() {
+  const box = $("aiReviewIssues");
+  if (!box) return;
+  const issues = (AI_REVIEW_DATA && AI_REVIEW_DATA.issues) || [];
+  box.querySelectorAll(".ai-review-issue").forEach((card) => {
+    const btn = card.querySelector(".ai-adopt");
+    if (!btn) return;
+    const index = Number(btn.dataset.i);
+    const issue = issues[index];
+    if (!issue) return;
+    const entry = aiQueuedEntry(issue.id);
+    card.classList.toggle("ai-issue-queued", !!entry);
+    const tag = card.querySelector(".ai-issue-queued-tag");
+    if (entry) {
+      const flushing = AI_FLUSHING_IDS.has(issue.id);
+      if (tag) {
+        tag.textContent = flushing
+          ? (entry.mode === "manual" ? "正在应用…" : "正在采纳…")
+          : (entry.mode === "manual" ? "已入队（人工修改）· 再次点击可撤销" : "已入队 · 再次点击可撤销");
+      }
+      btn.textContent = entry.mode === "manual" ? "撤销修改" : "撤销采纳";
+      btn.disabled = flushing;
+      btn.classList.toggle("ai-flushing", flushing);
+    } else {
+      if (tag) tag.textContent = "";
+      btn.textContent = "采纳建议";
+      btn.disabled = false;
+      btn.classList.remove("ai-flushing");
+    }
+  });
+}
+
+function aiMergeQueue(data) {
+  const issues = (data && data.issues) || [];
+  const valid = new Set(issues.filter((x) => !x.resolved).map((x) => x.id));
+  const seen = new Set();
+  const merged = [];
+  const push = (entry) => {
+    if (!entry || !entry.issue_id || !valid.has(entry.issue_id)) return;
+    if (seen.has(entry.issue_id)) return;
+    seen.add(entry.issue_id);
+    merged.push({
+      issue_id: entry.issue_id,
+      text: String(entry.text || ""),
+      mode: entry.mode === "manual" ? "manual" : "adopt",
+      queued_at: entry.queued_at || new Date().toISOString(),
+    });
+  };
+  (Array.isArray(data && data.pending_queue) ? data.pending_queue : []).forEach(push);
+  const local = aiReadLocalQueue();
+  const unsynced = [];
+  local.forEach((entry) => {
+    const before = merged.length;
+    push(entry);
+    const remoteHas = Array.isArray(data && data.pending_queue) &&
+      data.pending_queue.some((r) => r && r.issue_id === entry.issue_id);
+    if (merged.length > before && !remoteHas) unsynced.push(merged[merged.length - 1]);
+  });
+  AI_PENDING_QUEUE = merged;
+  aiSaveLocalQueue();
+  unsynced.forEach((entry) => aiPersistQueueEntry(entry));
+  return merged;
+}
+
+function aiSyncUnitsIntoDom(updatedUnits) {
+  (updatedUnits || []).forEach((u) => {
+    if (!u || !u.unit_id) return;
+    if (S.liveSeen) S.liveSeen[u.unit_id] = u.translation || "";
+    const node = document.querySelector("#units [data-id='" + cssEscape(u.unit_id) + "']");
+    if (!node) return;
+    const body = node.querySelector("[data-role='body']") || node.querySelector(".zh");
+    if (body) body.innerHTML = mdInline(u.translation || "（未翻译）");
+    const ta = node.querySelector("textarea");
+    if (ta && document.activeElement !== ta) ta.value = u.translation || "";
+  });
+  (AI_REVIEW_DATA.issues || []).forEach((issue) => {
+    const hit = (updatedUnits || []).find((u) => u && u.unit_id === issue.unit_id);
+    if (hit) issue.translation = hit.translation;
+  });
+}
+
+function cssEscape(value) {
+  if (window.CSS && typeof window.CSS.escape === "function") return window.CSS.escape(value);
+  return String(value).replace(/['"\\]/g, "\\$&");
+}
+
+async function flushAiPendingQueue(opts) {
+  opts = opts || {};
+  const keepLatest = Number(opts.keepLatest || 0);
+  const auto = !!opts.auto;
+  const queue = AI_PENDING_QUEUE || [];
+  const flushCount = keepLatest > 0
+    ? Math.max(0, queue.length - keepLatest) : queue.length;
+  if (flushCount <= 0 || AI_FLUSH_RUNNING) return;
+  const batch = queue.slice(0, flushCount);
+  if (!batch.length || !S.bookId) return;
+  AI_FLUSH_RUNNING = true;
+  batch.forEach((x) => AI_FLUSHING_IDS.add(x.issue_id));
+  const msg = $("aiQueueMsg");
+  if (msg) msg.textContent = (auto ? "自动" : "") + "正在生成并应用 " + batch.length + " 条…";
+  updateAiQueueBar();
+  batch.forEach((x) => updateAiIssueCard(x.issue_id));
+  let res = null;
+  let failed = [];
+  try {
+    res = await post(aiReviewUrl() + "/apply-batch", {
+      items: batch, generate_missing: true, snapshot: true, strict_safety: false,
+    });
+    failed = (res && res.failed) || [];
+  } catch (e) {
+    failed = [{error: e.message}];
+  }
+  const appliedIds = (res && res.applied_ids) || [];
+  AI_PENDING_QUEUE = (AI_PENDING_QUEUE || []).filter(
+    (x) => !appliedIds.includes(x.issue_id));
+  aiSaveLocalQueue();
+  const issues = (AI_REVIEW_DATA && AI_REVIEW_DATA.issues) || [];
+  appliedIds.forEach((id) => {
+    const issue = issues.find((x) => x.id === id);
+    if (issue) {
+      issue.resolved = true;
+      issue.resolved_by = issue.resolved_by || "adopt";
+      const entry = batch.find((b) => b.issue_id === id);
+      if (entry && entry.text) issue.replacement = entry.text;
+    }
+  });
+  if (res && res.updated_units) aiSyncUnitsIntoDom(res.updated_units);
+  AI_FLUSH_RUNNING = false;
+  AI_FLUSHING_IDS.clear();
+  if (failed.length) {
+    const text = "部分应用失败（" + failed.length + " 条，仍在队列中，可重试或人工修改）：" +
+      failed.slice(0, 3).map((f) => (f.issue_id ? f.issue_id + "：" : "") + (f.error || ""))
+        .join("；");
+    if (msg) msg.textContent = text;
+    if ($("aiReviewMeta")) $("aiReviewMeta").textContent = text;
+  } else if (msg) {
+    msg.textContent = "已应用 " + appliedIds.length + " 条";
+  }
+  const box = $("aiReviewIssues");
+  const scrollTop = box ? box.scrollTop : 0;
+  if (appliedIds.length) {
+    AI_RESOLVED_COUNT += appliedIds.length;
+    renderAiReview(AI_REVIEW_DATA);
+  } else {
+    batch.forEach((x) => updateAiIssueCard(x.issue_id));
+  }
+  if (box) box.scrollTop = scrollTop;
+  updateAiQueueBar();
+  if (!failed.length && (AI_PENDING_QUEUE || []).length >= AI_QUEUE_AUTO_THRESHOLD) {
+    setTimeout(() => flushAiPendingQueue({keepLatest: AI_QUEUE_KEEP_LATEST, auto: true}), 60);
+  }
+}
+
+async function clearAiPendingQueue() {
+  if (AI_FLUSH_RUNNING) return;
+  AI_PENDING_QUEUE = [];
+  aiSaveLocalQueue();
+  updateAiQueueBar();
+  updateAiQueuedCards();
+  await aiClearQueueRemote();
+}
+
+function aiUnitBoxValue(id, text) {
+  const el = $(id);
+  if (!el) return;
+  if ("value" in el) el.value = text || "";
+  else el.textContent = text || "";
+  aiAutoSizeBox(el);
+}
+
+function aiAutoSizeBox(el) {
+  if (!el || !el.style) return;
+  el.style.height = "auto";
+  const max = Math.max(120, Math.round(window.innerHeight * 0.32));
+  el.style.height = Math.min(el.scrollHeight + 2, max) + "px";
+}
+
+function aiSetPageInert(on) {
+  const overlay = $("aiUnitOverlay");
+  if (!overlay || !overlay.parentElement) return;
+  Array.from(overlay.parentElement.children).forEach((node) => {
+    if (node === overlay || node.tagName === "SCRIPT" || node.tagName === "STYLE") return;
+    if (on) {
+      if (!node.hasAttribute("data-ai-inert")) {
+        node.setAttribute("data-ai-inert", "1");
+        try { node.inert = true; } catch (e) { /* unsupported */ }
+      }
+    } else if (node.hasAttribute("data-ai-inert")) {
+      node.removeAttribute("data-ai-inert");
+      try { node.inert = false; } catch (e) { /* unsupported */ }
+    }
+  });
+}
+
+function copyAiUnitBox(boxId, buttonId) {
+  const box = $(boxId);
+  const button = $(buttonId);
+  if (!box || !button) return;
+  const text = "value" in box ? box.value : box.textContent;
+  const done = () => {
+    const old = button.textContent;
+    button.textContent = "已复制";
+    setTimeout(() => { button.textContent = old || "复制"; }, 1200);
+  };
+  const fallback = () => {
+    try {
+      const wasReadOnly = box.readOnly;
+      box.readOnly = false;
+      box.focus();
+      box.select();
+      const ok = document.execCommand("copy");
+      box.readOnly = wasReadOnly;
+      if (ok) done();
+    } catch (e) { /* ignore */ }
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text || "").then(done, fallback);
+  } else {
+    fallback();
+  }
+}
+
+const AI_REVIEW_PAGE_LIMIT = 40;
+let AI_RESOLVED_COUNT = 0;
+let AI_RESOLVED_LOADED = 0;
+let AI_RESOLVED_LOADING = false;
+let AI_UNRESOLVED_SHOWN = AI_REVIEW_PAGE_LIMIT;
+let AI_GROUPS_CACHE = null;
+
+function aiResolvedUrl(offset, limit) {
+  return aiReviewUrl() + "/resolved?offset=" + offset + "&limit=" + limit;
+}
+
+function isAiAutoAcceptable(x) {
+  if (!x) return false;
+  if (x.auto_acceptable === true) return true;
+  if (x.auto_acceptable === false) return false;
+  return !!x.reliable;
+}
+
+function aiResolvedLabel(x) {
+  const by = String((x && x.resolved_by) || "");
+  if (by === "dismiss") return "（已忽略）";
+  if (by === "noop") return "（无需改动）";
+  if (by === "adopt") return "（采纳 AI 建议）";
+  return "（人工修改）";
+}
+
+async function dismissAiIssue(issueId) {
+  if (!S.bookId || !issueId) return;
+  const card = $("aiReviewIssues")
+    ? $("aiReviewIssues").querySelector(".ai-review-issue[data-issue-id='" + cssEscape(issueId) + "']")
+    : null;
+  if (card) card.classList.add("ai-issue-queued");
+  try {
+    const res = await post(aiReviewUrl() + "/dismiss", {issue_ids: [issueId]});
+    (AI_REVIEW_DATA.issues || []).forEach((x) => {
+      if (x.id === issueId) { x.resolved = true; x.resolved_by = "dismiss"; }
+    });
+    if (res && res.resolved_count != null) AI_RESOLVED_COUNT = Number(res.resolved_count) || AI_RESOLVED_COUNT;
+    if (res && res.pending_queue != null) AI_PENDING_QUEUE = res.pending_queue;
+    AI_GROUPS_CACHE = null;
+    if (card && card.parentElement) card.parentElement.removeChild(card);
+    const countEl = $("aiReviewCount");
+    if (countEl) {
+      const unresolved = (AI_REVIEW_DATA.issues || []).filter((x) => !x.resolved).length;
+      countEl.textContent = "未处理 " + unresolved + " 条" +
+        (AI_RESOLVED_COUNT ? " · 已处理 " + AI_RESOLVED_COUNT + " 条" : "");
+    }
+    updateAiAdoptAllButton();
+    applyAiReviewFilter();
+  } catch (e) {
+    if (card) card.classList.remove("ai-issue-queued");
+    alert("忽略失败：" + e.message);
+  }
+}
+
+async function dismissAiGroup(issueIds) {
+  if (!S.bookId || !issueIds || !issueIds.length) return;
+  try {
+    const res = await post(aiReviewUrl() + "/dismiss", {issue_ids: issueIds});
+    const ids = new Set(issueIds);
+    (AI_REVIEW_DATA.issues || []).forEach((x) => {
+      if (ids.has(x.id)) { x.resolved = true; x.resolved_by = "dismiss"; }
+    });
+    if (res && res.resolved_count != null) AI_RESOLVED_COUNT = Number(res.resolved_count) || AI_RESOLVED_COUNT;
+    if (res && res.pending_queue != null) AI_PENDING_QUEUE = res.pending_queue;
+    AI_GROUPS_CACHE = null;
+    renderAiGroups();
+  } catch (e) {
+    alert("整组忽略失败：" + e.message);
+  }
+}
+
+async function adoptAiGroup(group) {
+  if (!S.bookId || !group || !group.issue_ids || !group.issue_ids.length) return;
+  if (AI_BATCH_RUNNING) return;
+  const ids = group.issue_ids.slice();
+  const issues = AI_REVIEW_DATA.issues || [];
+  const items = ids.map((id) => {
+    const x = issues.find((it) => it.id === id) || {};
+    return {issue_id: id, text: x.replacement || "", mode: "adopt"};
+  });
+  const needGen = items.some((it) => !it.text);
+  AI_BATCH_RUNNING = true;
+  ids.forEach((id) => AI_FLUSHING_IDS.add(id));
+  try {
+    const res = await post(aiReviewUrl() + "/apply-batch",
+      {items: items, generate_missing: needGen, snapshot: true, strict_safety: false});
+    const appliedIds = (res && res.applied_ids) || [];
+    issues.forEach((x) => {
+      if (appliedIds.includes(x.id)) { x.resolved = true; x.resolved_by = x.resolved_by || "adopt"; }
+    });
+    if (res && res.updated_units) aiSyncUnitsIntoDom(res.updated_units);
+    if (res && res.resolved_count != null) AI_RESOLVED_COUNT = Number(res.resolved_count) || AI_RESOLVED_COUNT;
+    if (res && res.pending_queue != null) AI_PENDING_QUEUE = res.pending_queue;
+    const failed = (res && res.failed) || [];
+    if (failed.length) {
+      alert("整组采纳完成 " + appliedIds.length + "/" + ids.length + " 条；失败：\n" +
+        failed.slice(0, 5).map((f) => (f.issue_id ? f.issue_id + "：" : "") + (f.error || "")).join("\n"));
+    }
+  } catch (e) {
+    alert("整组采纳失败：" + e.message);
+  } finally {
+    AI_BATCH_RUNNING = false;
+    ids.forEach((id) => AI_FLUSHING_IDS.delete(id));
+    AI_GROUPS_CACHE = null;
+    renderAiGroups();
+  }
+}
+
+async function loadAiGroups() {
+  if (!S.bookId) return null;
+  if (AI_GROUPS_CACHE) return AI_GROUPS_CACHE;
+  try {
+    const data = await api(aiReviewUrl() + "/groups");
+    AI_GROUPS_CACHE = data || {groups: [], ungrouped_count: 0};
+  } catch (e) {
+    AI_GROUPS_CACHE = {groups: [], ungrouped_count: 0};
+  }
+  return AI_GROUPS_CACHE;
+}
+
+async function renderAiGroups() {
+  const box = $("aiReviewIssues");
+  if (!box) return;
+  box.innerHTML = "<div class='cap'>正在加载分组…</div>";
+  const data = await loadAiGroups();
+  const groups = (data && data.groups) || [];
+  if (!groups.length) {
+    box.innerHTML = "<div class='cap'>暂无重复词条/人名分组。</div>";
+    return;
+  }
+  const html = groups.map((g, i) => {
+    const label = esc(g.label || g.key || "未命名");
+    const count = Number(g.count || 0);
+    const high = Number(g.high_count || 0);
+    const sample = esc(g.sample_problem || "");
+    return "<div class='ai-group-card' data-group-i='" + i + "'>" +
+      "<div class='ai-group-head'><span>" + label + "</span>" +
+      "<span class='ai-group-count'>· 影响 " + count + " 处（高置信 " + high + " 条）</span></div>" +
+      (sample ? "<div class='ai-group-sample'>" + sample + "</div>" : "") +
+      "<div class='ai-group-actions'>" +
+      "<button class='mini ai-group-adopt' type='button' data-i='" + i + "'>整组采纳</button>" +
+      "<button class='mini ai-group-dismiss' type='button' data-i='" + i + "'>整组忽略</button>" +
+      "</div></div>";
+  }).join("");
+  box.innerHTML = html;
+  box.querySelectorAll(".ai-group-adopt").forEach((btn) => {
+    btn.onclick = () => adoptAiGroup(groups[Number(btn.dataset.i)]);
+  });
+  box.querySelectorAll(".ai-group-dismiss").forEach((btn) => {
+    btn.onclick = () => dismissAiGroup(groups[Number(btn.dataset.i)].issue_ids || []);
+  });
+}
+
+function updateAiAdoptAllButton() {
+  const button = $("btnAiAdoptAll");
+  if (!button) return;
+  const unresolved = (AI_REVIEW_DATA.issues || []).filter((x) => !x.resolved);
+  const autoList = unresolved.filter(isAiAutoAcceptable);
+  const n = autoList.length;
+  if (AI_BATCH_RUNNING) {
+    button.hidden = false;
+    button.disabled = true;
+    return;
+  }
+  button.hidden = n === 0;
+  button.disabled = n === 0;
+  button.textContent = "一键接受高置信（" + n + "）";
+}
+
+function aiIssueCardHtml(x, index) {
+  const sev = String(x.severity || "medium");
+  const typ = String(x.type || "other");
+  const confidence = String(x.confidence || "medium");
+  const confLabel = { high: "高可信", medium: "中可信", low: "低可信" }[confidence] || "待判断";
+  const typeLabel = {
+    logic: "逻辑", contradiction: "自相矛盾", reference: "指代",
+    negation: "否定/条件", term: "术语", typo: "文字", omission: "漏译",
+    other: "其他",
+  };
+  const sevLabel = { high: "高", medium: "中", low: "低" };
+  const quoteText = (x.type === "omission" &&
+      (String(x.quote || "").includes("尚未翻译") || String(x.quote || "").includes("无译文")))
+    ? (x.original || x.quote || "") : (x.quote || "");
+  return "<div class='ai-review-issue sev-" + esc(sev) +
+    (x.resolved ? " ai-review-issue-resolved" : "") +
+    "' data-issue-id='" + esc(x.id || "") + "' data-reliable='" + (x.reliable ? "1" : "0") + "'>" +
+    "<div class='ai-review-issue-head'><b>" + esc(typeLabel[typ] || typ) +
+    "</b><span class='tag2'>" + esc(sevLabel[sev] || sev) + "</span>" +
+    "<span class='tag2 conf-" + esc(confidence) + "'>" + esc(confLabel) + "</span>" +
+    (x.unit_id ? "<span class='cap'>" + esc(x.unit_id) + "</span>" : "") + "</div>" +
+    (!x.resolved && x.block_reason && confidence === "high"
+      ? "<span class='ai-block-reason'>留人工：" + esc(x.block_reason) + "</span>" : "") +
+    (quoteText ? "<div class='ai-review-quote'>" + esc(quoteText) + "</div>" : "") +
+    "<div>" + esc(x.problem || "") + "</div>" +
+    (x.suggestion ? "<div class='ai-review-suggest'>建议：" + esc(x.suggestion) + "</div>" : "") +
+    "<div class='ai-issue-queued-tag'></div>" +
+    "<div class='ai-review-actions'>" +
+    (x.resolved ? "" :
+      "<button class='mini ai-adopt' type='button' data-i='" + esc(index) + "'>采纳建议</button>" +
+      "<button class='mini ai-manual' type='button' data-i='" + esc(index) + "'>人工修改</button>" +
+      "<button class='mini ai-dismiss' type='button' data-id='" + esc(x.id || "") + "'>忽略</button>") +
+    "<button class='mini ai-unit' type='button' data-i='" + esc(index) + "'>显示原文段落</button>" +
+    "</div>" +
+    (x.resolved
+      ? "<div class='ai-review-resolved'>已处理" + aiResolvedLabel(x) + "</div>"
+      : "") +
+    "</div>";
+}
+
+function bindAiIssueButtons(scope) {
+  if (!scope) return;
+  scope.querySelectorAll(".ai-adopt").forEach((btn) => {
+    btn.onclick = () => adoptAiIssue(Number(btn.dataset.i));
+  });
+  scope.querySelectorAll(".ai-manual").forEach((btn) => {
+    btn.onclick = () => manualAiIssue(Number(btn.dataset.i));
+  });
+  scope.querySelectorAll(".ai-unit").forEach((btn) => {
+    btn.onclick = () => showAiUnit(Number(btn.dataset.i));
+  });
+  scope.querySelectorAll(".ai-dismiss").forEach((btn) => {
+    btn.onclick = () => dismissAiIssue(btn.dataset.id);
+  });
+}
+
+function updateAiIssueCard(issueId) {
+  const box = $("aiReviewIssues");
+  if (!box || !issueId) return;
+  const card = box.querySelector(".ai-review-issue[data-issue-id='" + cssEscape(issueId) + "']");
+  if (!card) return;
+  const btn = card.querySelector(".ai-adopt");
+  if (!btn) return;
+  const entry = aiQueuedEntry(issueId);
+  card.classList.toggle("ai-issue-queued", !!entry);
+  const tag = card.querySelector(".ai-issue-queued-tag");
+  if (entry) {
+    const flushing = AI_FLUSHING_IDS.has(issueId);
+    if (tag) {
+      tag.textContent = flushing
+        ? (entry.mode === "manual" ? "正在应用…" : "正在采纳…")
+        : (entry.mode === "manual" ? "已入队（人工修改）· 再次点击可撤销" : "已入队 · 再次点击可撤销");
+    }
+    btn.textContent = entry.mode === "manual" ? "撤销修改" : "撤销采纳";
+    btn.disabled = flushing;
+    btn.classList.toggle("ai-flushing", flushing);
+  } else {
+    if (tag) tag.textContent = "";
+    btn.textContent = "采纳建议";
+    btn.disabled = false;
+    btn.classList.remove("ai-flushing");
+  }
+}
+
+function renderAiUnresolvedPage() {
+  const box = $("aiReviewIssues");
+  if (!box) return;
+  const issues = (AI_REVIEW_DATA && AI_REVIEW_DATA.issues) || [];
+  const unresolved = issues.filter((x) => !x.resolved);
+  const shown = unresolved.slice(0, AI_UNRESOLVED_SHOWN);
+  const html = shown.map((x) => aiIssueCardHtml(x, issues.indexOf(x))).join("") ||
+    "<div class='cap'>没有未处理的审阅问题。</div>";
+  const more = unresolved.length > AI_UNRESOLVED_SHOWN
+    ? "<button class='mini ai-load-more' id='btnAiMoreUnresolved' type='button'>加载更多未处理建议（剩余 " +
+      (unresolved.length - AI_UNRESOLVED_SHOWN) + " 条）</button>"
+    : "";
+  box.innerHTML = html + more;
+  bindAiIssueButtons(box);
+  const moreBtn = $("btnAiMoreUnresolved");
+  if (moreBtn) moreBtn.onclick = () => {
+    AI_UNRESOLVED_SHOWN += AI_REVIEW_PAGE_LIMIT;
+    renderAiUnresolvedPage();
+    applyAiReviewFilter();
+    updateAiQueuedCards();
+  };
+  applyAiReviewFilter();
+  updateAiQueuedCards();
+}
+
+function renderAiResolvedArchive() {
+  const box = $("aiReviewIssues");
+  if (!box) return;
+  const n = AI_RESOLVED_COUNT;
+  if (!n) return;
+  const details = document.createElement("details");
+  details.className = "ai-resolved-archive";
+  details.id = "aiResolvedArchive";
+  details.innerHTML = "<summary>已处理 " + n + " 条（点击展开查看）</summary>" +
+    "<div class='ai-resolved-list' id='aiResolvedList'></div>" +
+    "<button class='mini ai-load-more' id='btnAiMoreResolved' type='button' hidden>加载更多已处理</button>";
+  box.appendChild(details);
+  details.addEventListener("toggle", () => {
+    if (details.open && !AI_RESOLVED_LOADED) loadAiResolvedPage();
+  });
+  const more = details.querySelector("#btnAiMoreResolved");
+  if (more) more.onclick = () => loadAiResolvedPage();
+}
+
+async function loadAiResolvedPage() {
+  if (AI_RESOLVED_LOADING || !S.bookId) return;
+  AI_RESOLVED_LOADING = true;
+  const list = $("aiResolvedList");
+  const more = $("btnAiMoreResolved");
+  if (more) { more.disabled = true; more.textContent = "加载中…"; }
+  try {
+    const data = await api(aiResolvedUrl(AI_RESOLVED_LOADED, AI_REVIEW_PAGE_LIMIT));
+    const items = (data && data.items) || [];
+    if (list) {
+      const frag = document.createElement("div");
+      frag.innerHTML = items.map((x) => aiIssueCardHtml(x, -1)).join("");
+      bindAiIssueButtons(frag);
+      Array.from(frag.children).forEach((c) => list.appendChild(c));
+    }
+    AI_RESOLVED_LOADED += items.length;
+    if (more) {
+      more.hidden = !(data && data.has_more);
+      more.disabled = false;
+      more.textContent = "加载更多已处理";
+    }
+  } catch (e) {
+    if (more) { more.disabled = false; more.textContent = "加载更多已处理"; }
+  } finally {
+    AI_RESOLVED_LOADING = false;
+  }
+}
+
 function renderAiReview(data) {
   const panel = $("aiReviewPanel");
   if (!panel) return;
@@ -6963,28 +7672,34 @@ function renderAiReview(data) {
   const box = $("aiReviewIssues");
   if (!box) return;
   AI_REVIEW_DATA = {issues: issues};
+  aiMergeQueue(data);
   const unresolved = issues.filter((x) => !x.resolved);
   const resolved = issues.filter((x) => x.resolved);
-  const reliable = unresolved.filter((x) => !!x.reliable);
-  const manualOnly = unresolved.filter((x) => !x.reliable);
+  AI_RESOLVED_COUNT = Number(data.resolved_count != null ? data.resolved_count : resolved.length) || 0;
+  AI_RESOLVED_LOADED = 0;
+  AI_UNRESOLVED_SHOWN = AI_REVIEW_PAGE_LIMIT;
+  const reliable = unresolved.filter(isAiAutoAcceptable);
+  const manualOnly = unresolved.filter((x) => !isAiAutoAcceptable(x));
   if ($("aiReviewCount")) {
     $("aiReviewCount").textContent = "未处理 " + unresolved.length + " 条" +
-      (resolved.length ? " · 已处理 " + resolved.length + " 条" : "");
+      (AI_RESOLVED_COUNT ? " · 已处理 " + AI_RESOLVED_COUNT + " 条" : "");
   }
   const allButton = $("btnAiAdoptAll");
   if (allButton) {
-    allButton.hidden = running || !unresolved.length;
-    allButton.disabled = AI_BATCH_RUNNING || !unresolved.length;
+    const autoN = reliable.length;
+    allButton.hidden = running || autoN === 0;
+    allButton.disabled = AI_BATCH_RUNNING || autoN === 0;
     allButton.textContent = AI_BATCH_RUNNING
-      ? "正在接受全部建议…"
-      : "一键接受全部（" + unresolved.length + "）";
+      ? "正在接受高置信建议…"
+      : "一键接受高置信（" + autoN + "）";
   }
   const filters = $("aiReviewFilters");
   if (filters) {
     filters.hidden = !issues.length;
     const defs = [
       ["manual", "需人工 " + manualOnly.length],
-      ["auto", "可自动 " + reliable.length],
+      ["auto", "高置信可自动 " + reliable.length],
+      ["groups", "按词条分组 " + (AI_GROUPS_CACHE && AI_GROUPS_CACHE.groups ? AI_GROUPS_CACHE.groups.length : 0)],
       ["all", "全部 " + unresolved.length],
     ];
     filters.querySelectorAll("[data-review-filter]").forEach((btn) => {
@@ -6994,76 +7709,28 @@ function renderAiReview(data) {
       btn.classList.toggle("active", key === AI_REVIEW_FILTER);
       btn.onclick = () => {
         AI_REVIEW_FILTER = key;
-        applyAiReviewFilter();
+        if (key === "groups") {
+          renderAiGroups();
+        } else {
+          renderAiUnresolvedPage();
+        }
         filters.querySelectorAll("[data-review-filter]").forEach((b) =>
           b.classList.toggle("active", b.dataset.reviewFilter === key));
       };
     });
   }
-  if (!issues.length) {
+  if (!issues.length && !AI_RESOLVED_COUNT) {
     box.innerHTML = state === "done"
       ? "<div class='cap'>没有发现可定位的逻辑或低级错误；仍建议人工复核关键论证。</div>"
       : "";
+    updateAiQueueBar();
+    updateAiQueuedCards();
     return;
   }
-  const typeLabel = {
-    logic: "逻辑", contradiction: "自相矛盾", reference: "指代",
-    negation: "否定/条件", term: "术语", typo: "文字", omission: "漏译",
-    other: "其他",
-  };
-  const sevLabel = { high: "高", medium: "中", low: "低" };
-  const unresolvedCards = [];
-  const resolvedCards = [];
-  issues.forEach((x, index) => {
-    const sev = String(x.severity || "medium");
-    const typ = String(x.type || "other");
-    const confidence = String(x.confidence || "medium");
-    const confLabel = { high: "高可信", medium: "中可信", low: "低可信" }[confidence] || "待判断";
-    const quoteText = (x.type === "omission" &&
-        (String(x.quote || "").includes("尚未翻译") || String(x.quote || "").includes("无译文")))
-      ? (x.original || x.quote || "") : (x.quote || "");
-    const card = "<div class='ai-review-issue sev-" + esc(sev) +
-      (x.resolved ? " ai-review-issue-resolved" : "") +
-      "' data-reliable='" + (x.reliable ? "1" : "0") + "'>" +
-      "<div class='ai-review-issue-head'><b>" + esc(typeLabel[typ] || typ) +
-      "</b><span class='tag2'>" + esc(sevLabel[sev] || sev) + "</span>" +
-      "<span class='tag2 conf-" + esc(confidence) + "'>" + esc(confLabel) + "</span>" +
-      (x.unit_id ? "<span class='cap'>" + esc(x.unit_id) + "</span>" : "") + "</div>" +
-      (quoteText ? "<div class='ai-review-quote'>" + esc(quoteText) + "</div>" : "") +
-      "<div>" + esc(x.problem || "") + "</div>" +
-      (x.suggestion ? "<div class='ai-review-suggest'>建议：" + esc(x.suggestion) + "</div>" : "") +
-      "<div class='ai-review-actions'>" +
-      (x.resolved ? "" :
-        "<button class='mini ai-adopt' type='button' data-i='" + esc(index) + "'>采纳建议</button>" +
-        "<button class='mini ai-manual' type='button' data-i='" + esc(index) + "'>人工修改</button>") +
-      "<button class='mini ai-unit' type='button' data-i='" + esc(index) + "'>显示原文段落</button>" +
-      "</div>" +
-      (x.resolved
-        ? "<div class='ai-review-resolved'>已处理" +
-          (x.resolved_by === "adopt" ? "（采纳 AI 建议）" : "（人工修改）") + "</div>"
-        : "") +
-      "</div>";
-    if (x.resolved) resolvedCards.push(card);
-    else unresolvedCards.push(card);
-  });
-  const unresolvedHtml = unresolvedCards.join("") ||
-    "<div class='cap'>没有未处理的审阅问题。</div>";
-  const resolvedHtml = resolved.length
-    ? "<details class='ai-resolved-archive'><summary>已处理 " + resolved.length +
-      " 条（展开查看）</summary><div class='ai-resolved-list'>" +
-      resolvedCards.join("") + "</div></details>"
-    : "";
-  box.innerHTML = unresolvedHtml + resolvedHtml;
-  box.querySelectorAll(".ai-adopt").forEach((btn) => {
-    btn.onclick = () => adoptAiIssue(Number(btn.dataset.i));
-  });
-  box.querySelectorAll(".ai-manual").forEach((btn) => {
-    btn.onclick = () => manualAiIssue(Number(btn.dataset.i));
-  });
-  box.querySelectorAll(".ai-unit").forEach((btn) => {
-    btn.onclick = () => showAiUnit(Number(btn.dataset.i));
-  });
-  applyAiReviewFilter();
+  renderAiUnresolvedPage();
+  renderAiResolvedArchive();
+  updateAiQueueBar();
+  updateAiQueuedCards();
 }
 
 let _pollAiReviewInflight = false;
@@ -7123,7 +7790,7 @@ async function startAiReview() {
 async function loadAiReview() {
   if (!S.bookId) return;
   try {
-    const data = await api(aiReviewUrl());
+    const data = await api(aiReviewUrl() + "?include_resolved=0");
     renderAiReview(data);
     if ((data.state === "running" || data.running) && !AI_REVIEW_TIMER) {
       AI_REVIEW_TIMER = setInterval(pollAiReview, 1600);
@@ -7197,58 +7864,89 @@ async function terminateAiReview() {
 
 async function adoptAiIssue(index) {
   const issue = (AI_REVIEW_DATA.issues || [])[index];
-  if (!issue) return;
-  const button = document.querySelector(".ai-adopt[data-i='" + index + "']");
-  if (button) button.disabled = true;
-  if ($("aiReviewMeta")) $("aiReviewMeta").textContent =
-    issue.replacement ? "正在应用 AI 建议…" : "AI 正在为这一段生成替换译文…";
-  try {
-    await post(aiReviewUrl() + "/apply",
-      {issue_id: issue.id, text: issue.replacement || "", mode: "adopt"});
-    issue.resolved = true;
-    issue.resolved_by = "adopt";
-    renderAiReview(AI_REVIEW_DATA);
-    await loadAiReview();
-    await loadUnits();
-    if ($("aiReviewMeta")) $("aiReviewMeta").textContent = "已采纳并写入译文";
-  } catch (e) {
-    if (button) button.disabled = false;
-    if ($("aiReviewMeta")) $("aiReviewMeta").textContent = "采纳失败：" + e.message;
-    alert("采纳失败：" + e.message);
+  if (!issue || issue.resolved) return;
+  if (AI_FLUSHING_IDS.has(issue.id)) return;
+  const existing = aiQueuedEntry(issue.id);
+  if (existing) {
+    aiQueueDrop(issue.id);
+    updateAiQueueBar();
+    updateAiIssueCard(issue.id);
+    aiDeleteQueueEntry(issue.id);
+    return;
   }
+  const entry = {
+    issue_id: issue.id,
+    text: issue.replacement || "",
+    mode: "adopt",
+    queued_at: new Date().toISOString(),
+  };
+  aiQueuePush(entry);
+  updateAiQueueBar();
+  updateAiIssueCard(issue.id);
+  if ($("aiReviewMeta")) $("aiReviewMeta").textContent = "已加入待应用队列";
+  aiPersistQueueEntry(entry);
+  aiMaybeAutoFlush();
 }
 
 async function adoptAllAiIssues() {
   const unresolved = (AI_REVIEW_DATA.issues || []).filter((x) => !x.resolved);
-  const list = unresolved;
+  const list = unresolved.filter(isAiAutoAcceptable);
+  const heldBack = unresolved.length - list.length;
   if (!list.length || AI_BATCH_RUNNING) return;
   const ok = typeof showAppConfirm === "function"
-    ? await showAppConfirm("一键接受全部建议",
-        "将自动采纳全部 " + list.length + " 条待处理建议。",
+    ? await showAppConfirm("一键接受高置信",
+        "将极速应用 " + list.length + " 条高置信安全建议（纯本地，无需等待大模型）；其余 " +
+        heldBack + " 条中/低置信或语义建议将保留供人工复核。",
         "开始接受")
-    : confirm("将自动接受全部 " + list.length + " 条待处理建议，继续吗？");
+    : confirm("将极速应用 " + list.length + " 条高置信安全建议；其余 " + heldBack + " 条保留人工复核，继续吗？");
   if (!ok) return;
   AI_BATCH_RUNNING = true;
+  AI_FLUSH_RUNNING = true;
+  const items = list.map((x) => ({issue_id: x.id, text: x.replacement || "", mode: "adopt"}));
+  items.forEach((it) => AI_FLUSHING_IDS.add(it.issue_id));
   const button = $("btnAiAdoptAll");
-  if (button) { button.disabled = true; button.hidden = false; button.textContent = "正在自动接受 " + list.length + " 条…"; }
+  const spinner = "<span class='et-spinner'></span>";
+  if (button) {
+    button.disabled = true; button.hidden = false;
+    button.innerHTML = spinner + "正在应用 " + list.length + " 条…";
+  }
+  if ($("aiQueueSpinner")) $("aiQueueSpinner").hidden = false;
+  if ($("aiQueueMsg")) $("aiQueueMsg").textContent = "正在应用 " + list.length + " 条…";
   let applied = 0;
   let failed = [];
+  let res = null;
   try {
-    const res = await post(aiReviewUrl() + "/apply-batch",
-      {items: list.map((x) => ({issue_id: x.id, text: x.replacement || "", mode: "adopt"}))});
+    res = await post(aiReviewUrl() + "/apply-batch",
+      {items: items, generate_missing: false, snapshot: true, strict_safety: true});
     applied = Number((res && res.applied) || 0);
     failed = (res && res.failed) || [];
   } catch (e) {
     failed = [{error: e.message}];
   }
+  const appliedIds = (res && res.applied_ids) || [];
+  AI_PENDING_QUEUE = (AI_PENDING_QUEUE || []).filter(
+    (x) => !appliedIds.includes(x.issue_id));
+  aiSaveLocalQueue();
+  (AI_REVIEW_DATA.issues || []).forEach((x) => {
+    if (appliedIds.includes(x.id)) { x.resolved = true; x.resolved_by = x.resolved_by || "adopt"; }
+  });
+  if (res && res.updated_units) aiSyncUnitsIntoDom(res.updated_units);
+  if (res && res.resolved_count != null) AI_RESOLVED_COUNT = Number(res.resolved_count) || AI_RESOLVED_COUNT;
+  if (res && res.pending_queue != null) AI_PENDING_QUEUE = res.pending_queue;
   AI_BATCH_RUNNING = false;
-  await loadAiReview();
-  await loadUnits();
+  AI_FLUSH_RUNNING = false;
+  AI_FLUSHING_IDS.clear();
+  AI_GROUPS_CACHE = null;
+  if ($("aiQueueSpinner")) $("aiQueueSpinner").hidden = true;
+  if ($("aiQueueMsg")) $("aiQueueMsg").textContent = failed.length
+    ? "部分失败 " + failed.length + " 条" : "已应用 " + applied + " 条";
+  const box = $("aiReviewIssues");
+  const scrollTop = box ? box.scrollTop : 0;
+  renderAiReview(AI_REVIEW_DATA);
+  if (box) box.scrollTop = scrollTop;
   if (failed.length) {
     alert("批量采纳完成 " + applied + "/" + list.length + " 条；失败：\n" +
       failed.slice(0, 5).map((f) => (f.issue_id ? f.issue_id + "：" : "") + (f.error || "")).join("\n"));
-  } else if (button) {
-    button.textContent = "已自动接受 " + applied + " 条";
   }
 }
 
@@ -7262,8 +7960,11 @@ function manualAiIssue(index) {
       : (issue.quote ? "相关引文：" + issue.quote : "");
   }
   if ($("aiEditText")) {
-    $("aiEditText").value = issue.translation ||
-      (issue.type === "omission" ? "" : (issue.quote || ""));
+    const queued = aiQueuedEntry(issue.id);
+    let draft = "";
+    try { draft = window.localStorage.getItem(aiDraftKey(issue.id)) || ""; } catch (e) { draft = ""; }
+    $("aiEditText").value = (queued && queued.mode === "manual" && queued.text) ? queued.text
+      : (draft || issue.translation || (issue.type === "omission" ? "" : (issue.quote || "")));
     $("aiEditOverlay").hidden = false;
     $("aiEditText").focus();
   }
@@ -7283,24 +7984,20 @@ async function confirmAiEdit() {
     return;
   }
   if ($("btnAiEditConfirm")) $("btnAiEditConfirm").disabled = true;
-  try {
-    await post(aiReviewUrl() + "/apply",
-      {issue_id: issue.id, text: text, mode: "manual"});
-    issue.resolved = true;
-    issue.resolved_by = "manual";
-    closeAiEdit();
-    renderAiReview(AI_REVIEW_DATA);
-    await loadAiReview();
-    await loadUnits();
-  } catch (e) {
-    if ($("aiEditSource")) $("aiEditSource").textContent = "保存失败：" + e.message;
-  } finally {
-    if ($("btnAiEditConfirm")) $("btnAiEditConfirm").disabled = false;
-  }
+  const entry = {
+    issue_id: issue.id, text: text, mode: "manual",
+    queued_at: new Date().toISOString(),
+  };
+  aiQueuePush(entry);
+  try { window.localStorage.removeItem(aiDraftKey(issue.id)); } catch (e) { /* ignore */ }
+  closeAiEdit();
+  updateAiQueueBar();
+  updateAiIssueCard(issue.id);
+  if ($("aiReviewMeta")) $("aiReviewMeta").textContent = "已加入待应用队列（人工修改）";
+  aiPersistQueueEntry(entry);
+  aiMaybeAutoFlush();
+  if ($("btnAiEditConfirm")) $("btnAiEditConfirm").disabled = false;
 }
-
-
-
 
 /* ---------------- online dictionary popup ---------------- */
 let DICT_TIMER = null;
@@ -7425,7 +8122,8 @@ function selectedDictionaryWord() {
 
 function selectedTextareaLookup() {
   const ta = document.activeElement;
-  if (!ta || ta.id !== "aiEditText" || ta.selectionStart === ta.selectionEnd) return null;
+  if (!ta || ["aiEditText", "aiUnitSource", "aiUnitTranslation"].indexOf(ta.id) < 0 ||
+      ta.selectionStart === ta.selectionEnd) return null;
   const word = cleanDictWord(ta.value.slice(ta.selectionStart, ta.selectionEnd));
   if (!word) return null;
   return {word: word, rect: ta.getBoundingClientRect()};
@@ -7544,6 +8242,8 @@ document.addEventListener("keydown", function (event) {
 
 function closeAiUnit() {
   if ($("aiUnitOverlay")) $("aiUnitOverlay").hidden = true;
+  document.body.classList.remove("ai-unit-open");
+  aiSetPageInert(false);
 }
 
 function showAiUnit(index) {
@@ -7551,18 +8251,17 @@ function showAiUnit(index) {
   const overlay = $("aiUnitOverlay");
   if (!issue || !overlay) return;
   overlay.hidden = false;
+  document.body.classList.add("ai-unit-open");
+  aiSetPageInert(true);
   if ($("aiUnitMeta")) $("aiUnitMeta").textContent =
     (issue.unit_id || "") + (issue.type ? " · " + issue.type : "");
-  if ($("aiUnitSource")) $("aiUnitSource").textContent =
-    issue.original || issue.quote || "（没有原文）";
-  if ($("aiUnitTranslation")) $("aiUnitTranslation").textContent =
-    issue.translation || "（该段暂无译文）";
+  aiUnitBoxValue("aiUnitSource", issue.original || issue.quote || "（没有原文）");
+  aiUnitBoxValue("aiUnitTranslation", issue.translation || "（该段暂无译文）");
   api(aiReviewUrl() + "/unit?unit_id=" + encodeURIComponent(issue.unit_id || ""))
     .then((data) => {
       if (overlay.hidden) return;
-      if ($("aiUnitSource")) $("aiUnitSource").textContent = data.source || "（没有原文）";
-      if ($("aiUnitTranslation")) $("aiUnitTranslation").textContent =
-        data.translation || "（该段暂无译文）";
+      aiUnitBoxValue("aiUnitSource", data.source || "（没有原文）");
+      aiUnitBoxValue("aiUnitTranslation", data.translation || "（该段暂无译文）");
     }).catch((e) => {
       if ($("aiUnitMeta")) $("aiUnitMeta").textContent = "读取失败：" + e.message;
     });
@@ -7576,13 +8275,61 @@ document.addEventListener("pointerdown", function (event) {
   if (event.target === overlay || (card && !card.contains(event.target))) closeAiUnit();
 }, true);
 document.addEventListener("keydown", function (event) {
+  const overlay = $("aiUnitOverlay");
+  if (overlay && !overlay.hidden && (event.ctrlKey || event.metaKey) &&
+      String(event.key || "").toLowerCase() === "a") {
+    event.preventDefault();
+    const active = document.activeElement;
+    let box = (active && (active.id === "aiUnitSource" || active.id === "aiUnitTranslation"))
+      ? active : ($("aiUnitSource"));
+    if (box) {
+      box.focus();
+      if (typeof box.select === "function") box.select();
+    }
+    return;
+  }
   if (event.key === "Escape") closeAiUnit();
+});
+if ($("btnCopyAiUnitSource")) {
+  $("btnCopyAiUnitSource").onclick = () => copyAiUnitBox("aiUnitSource", "btnCopyAiUnitSource");
+}
+if ($("btnCopyAiUnitTranslation")) {
+  $("btnCopyAiUnitTranslation").onclick =
+    () => copyAiUnitBox("aiUnitTranslation", "btnCopyAiUnitTranslation");
+}
+if ($("btnAiQueueFlush")) {
+  $("btnAiQueueFlush").onclick = () => flushAiPendingQueue({keepLatest: 0, auto: false});
+}
+if ($("btnAiQueueClear")) $("btnAiQueueClear").onclick = clearAiPendingQueue;
+if ($("aiEditText")) {
+  $("aiEditText").addEventListener("input", function () {
+    const issue = (AI_REVIEW_DATA.issues || [])[AI_EDIT_INDEX];
+    if (!issue) return;
+    try {
+      window.localStorage.setItem(aiDraftKey(issue.id), $("aiEditText").value);
+    } catch (e) { /* ignore */ }
+  });
+}
+window.addEventListener("beforeunload", function () { aiSaveLocalQueue(); });
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState === "hidden") aiSaveLocalQueue();
+});
+["aiUnitSource", "aiUnitTranslation"].forEach((id) => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener("mouseup", scheduleDictionaryLookup);
+  el.addEventListener("keyup", scheduleDictionaryLookup);
 });
 
 
 function applyAiReviewFilter() {
   const box = $("aiReviewIssues");
   if (!box) return;
+  if (AI_REVIEW_FILTER === "groups") {
+    const empty = $("aiReviewFilterEmpty");
+    if (empty) empty.hidden = true;
+    return;
+  }
   let visible = 0;
   let total = 0;
   box.querySelectorAll(".ai-review-issue:not(.ai-review-issue-resolved)").forEach((card) => {
@@ -7800,9 +8547,10 @@ async function startPdfOcr() {
     title: ($("ocrTitle") ? $("ocrTitle").value : "").trim(),
     mode,
     ocr_model: $("ocrModel") ? $("ocrModel").value : "PP-OCRv6_medium",
-    dpi: Number($("ocrDpi") ? $("ocrDpi").value : 400) || 400,
+    dpi: Number($("ocrDpi") ? $("ocrDpi").value : 250) || 250,
     image_profile: $("ocrProfile") ? $("ocrProfile").value : "old_book",
     detect_spread: Boolean($("ocrSpread") && $("ocrSpread").checked),
+    use_mineru: Boolean($("ocrUseMineru") && $("ocrUseMineru").checked),
     preserve_pdf_layout: Boolean($("ocrPreserveLayout") && $("ocrPreserveLayout").checked),
     ai_correct: Boolean($("ocrAiCorrect") && $("ocrAiCorrect").checked),
     ai_notes: Boolean($("ocrAiNotes") && $("ocrAiNotes").checked),
@@ -7834,12 +8582,38 @@ async function startPdfOcr() {
   }
 }
 
+function _fmtDuration(sec) {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return "0秒";
+  const s = Math.round(n);
+  if (s < 60) return s + "秒";
+  const m = Math.floor(s / 60);
+  const rs = s % 60;
+  if (m < 60) return rs ? (m + "分" + rs + "秒") : (m + "分");
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? (h + "小时" + rm + "分") : (h + "小时");
+}
+
 function renderPdfOcrJob(job) {
   if (!job) return;
   if ($("ocrProgressPanel")) $("ocrProgressPanel").hidden = false;
   if ($("ocrStageLabel")) $("ocrStageLabel").textContent = job.stage || job.state || "运行中";
   if ($("ocrProgressBar")) $("ocrProgressBar").style.width = Math.max(0, Math.min(100, Number(job.progress || 0))) + "%";
   if ($("ocrProgressText")) $("ocrProgressText").textContent = (job.progress || 0) + "% · " + (job.message || "");
+  const etaEl = $("ocrEtaText");
+  if (etaEl) {
+    if (job.state === "running" || job.state === "queued") {
+      const etaPart = job.eta_sec != null
+        ? " · 预计剩余约 " + _fmtDuration(job.eta_sec)
+        : " · 预计剩余计算中…";
+      etaEl.textContent = "已用 " + _fmtDuration(job.elapsed_sec) + etaPart;
+    } else if (job.state === "done") {
+      etaEl.textContent = "总耗时 " + _fmtDuration(job.elapsed_sec);
+    } else {
+      etaEl.textContent = "";
+    }
+  }
   if ($("ocrLogs")) {
     $("ocrLogs").textContent = (job.logs || []).join("\n");
     $("ocrLogs").scrollTop = $("ocrLogs").scrollHeight;
@@ -8169,10 +8943,18 @@ async function loadPdfOcrJobs() {
             ? "<div class='ocr-job-hint'>点击卡片查看操作弹窗，或直接继续识别</div>"
             : "";
 
+      const rawPct = Number(j.progress || 0);
+      const pct = Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : 0;
+      const runningBar = running
+        ? "<div class='pbar pbar-sm'><div class='pbar-in' style='width:" + pct + "%'></div></div>"
+          + "<div class='ocr-progress-meta'><span class='hint'>已用 " + _fmtDuration(j.elapsed_sec) + "</span>"
+          + "<span class='hint'>" + (j.eta_sec != null ? ("预计剩余约 " + _fmtDuration(j.eta_sec)) : "预计剩余计算中…") + "</span></div>"
+        : "";
+
       return "<div class='" + cardClass + "' data-job-id='" + esc(j.job_id) + "'" + onclickAttr + ">"
         + "<div><b>" + esc(j.title || j.job_id) + "</b> " + st + esc(meta) + "</div>"
         + "<div class='hint'>" + esc(j.message || "") + " · " + esc(j.started_at || "") + "</div>"
-        + hint + actions + "</div>";
+        + runningBar + hint + actions + "</div>";
     }).join("");
   } catch (e) {
     box.innerHTML = "<p class='warn'>加载记录失败：" + esc(e.message) + "</p>";

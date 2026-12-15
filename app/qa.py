@@ -149,12 +149,15 @@ def run_checks(ms: Manuscript, items: list[Any],
     rhetoric_hints: list[dict[str, Any]] = []
     emotion_tone_hints: list[dict[str, Any]] = []
     foreign_language_hints: list[dict[str, Any]] = []
+    misplaced_footnotes: list[dict[str, Any]] = []
     allowed_global = [getattr(i, "source", "") for i in items]
     for u in units:
         if u.translation is None:
             continue
         if marker_indices(u.translation) != {s.index for s in u.slots}:
             marker_failures.append(u.unit_id)
+        # Render each unit's source/translation plain text ONCE per unit.
+        src_plain = u.source_plain()
         plain = u.translation_plain()
         # Template cards and reference-translation samples are prompt-only.
         # If one of their headers ever lands in a translation, fail loudly.
@@ -167,24 +170,24 @@ def run_checks(ms: Manuscript, items: list[Any],
                 annotation_leftovers.append(u.unit_id)
                 break
             seen.add(key)
-        src_nums = languages.numbers(u.source_plain(), lang)
+        src_nums = languages.numbers(src_plain, lang)
         dst_nums = languages.numbers(plain, tgt_lang)
         if src_nums and not src_nums.issubset(dst_nums):
             number_mismatch.append(u.unit_id)
-        if neg_src.search(u.source_plain()) and not neg_tgt.search(plain):
+        if neg_src.search(src_plain) and not neg_tgt.search(plain):
             negation_suspects.append(u.unit_id)
         allowed = allowed_global + list(u.annotated_names or []) + [
             str(t.get("source", "")) for t in (u.terms_used or []) if isinstance(t, dict)]
-        if untranslated_brackets(u.source_plain(), plain,
+        if untranslated_brackets(src_plain, plain,
                                  [a for a in allowed if a], lang,
                                  target_lang=tgt_lang):
             bracket_residues.append(u.unit_id)
-        spans = untranslated_spans(u.source_plain(), plain,
+        spans = untranslated_spans(src_plain, plain,
                                   [a for a in allowed if a], lang,
                                   target_lang=tgt_lang)
         if spans:
             untranslated_blocks.append({"unit_id": u.unit_id, "excerpt": spans[0]})
-        shapes = bracket_shape_issues(u.source_plain(), plain)
+        shapes = bracket_shape_issues(src_plain, plain)
         if shapes:
             bracket_shape.append({"unit_id": u.unit_id, "issues": shapes})
         if tgt_is_chinese:
@@ -192,20 +195,24 @@ def run_checks(ms: Manuscript, items: list[Any],
             if risk_words:
                 locale_risks.append({"unit_id": u.unit_id, "words": risk_words[:5]})
         if lang == "en" and tgt_is_chinese:
-            if (SIMILE_SRC_RE.search(u.source_plain())
+            if (SIMILE_SRC_RE.search(src_plain)
                     and not SIMILE_ZH_RE.search(plain)):
                 rhetoric_hints.append({"unit_id": u.unit_id,
                                        "kind": "simile_marker_missing"})
-            if RHETORICAL_Q_RE.search(u.source_plain()) and not QUESTION_ZH_RE.search(plain):
+            if RHETORICAL_Q_RE.search(src_plain) and not QUESTION_ZH_RE.search(plain):
                 emotion_tone_hints.append({"unit_id": u.unit_id,
                                            "kind": "rhetorical_question_flattened"})
-            if EXHORTATION_RE.search(u.source_plain()) and not EXHORTATION_ZH_RE.search(plain):
+            if EXHORTATION_RE.search(src_plain) and not EXHORTATION_ZH_RE.search(plain):
                 emotion_tone_hints.append({"unit_id": u.unit_id,
                                            "kind": "exhortation_softened"})
         if not languages.is_chinese_script_pair(lang, tgt_lang):
-            for hint in foreign.qa_hints(u.source_plain(), plain, lang,
+            for hint in foreign.qa_hints(src_plain, plain, lang,
                                          target_lang=tgt_lang):
                 foreign_language_hints.append({"unit_id": u.unit_id, **hint})
+        # Collect misplaced-footnote hints in the same pass (no second walk).
+        info = footnotes.detect_misplaced_footnotes(u)
+        if info:
+            misplaced_footnotes.append(info)
 
     terms = consistency_report(ms, items, lang)
     coverage = term_coverage(ms, items, lang)
@@ -263,8 +270,7 @@ def run_checks(ms: Manuscript, items: list[Any],
         "downgraded_units": build_report.get("downgraded", [])[:50],
         # Hint only: paragraphs whose footnote labels are piled at the end or
         # duplicated inline. Never rewrites a translation by itself.
-        "misplaced_footnotes": [info for u in ms.all_units()
-                                if (info := footnotes.detect_misplaced_footnotes(u))][:50],
+        "misplaced_footnotes": misplaced_footnotes[:50],
         "unparsed_documents": build_report.get("unparsed", []),
         "note_links": verify_report.get("note_links", 0),
         "valid_links": verify_report.get("valid_links", 0),

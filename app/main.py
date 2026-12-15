@@ -1243,10 +1243,18 @@ def start_ai_review(book_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/books/{book_id}/ai-review")
-def get_ai_review(book_id: str) -> dict[str, Any]:
+def get_ai_review(book_id: str, include_resolved: bool = True) -> dict[str, Any]:
     if not store.p_manuscript(book_id).exists():
         raise HTTPException(404, "项目不存在")
-    return ai_review.public(book_id)
+    return ai_review.public(book_id, include_resolved=include_resolved)
+
+
+@app.get("/api/books/{book_id}/ai-review/resolved")
+def get_ai_review_resolved(book_id: str, offset: int = 0,
+                           limit: int = 50) -> dict[str, Any]:
+    if not store.p_manuscript(book_id).exists():
+        raise HTTPException(404, "项目不存在")
+    return ai_review.resolved_issues_page(book_id, offset, limit)
 
 
 @app.post("/api/books/{book_id}/ai-review/pause")
@@ -1310,11 +1318,77 @@ def apply_ai_review(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 @app.post("/api/books/{book_id}/ai-review/apply-batch")
 def apply_ai_review_batch(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not store.p_manuscript(book_id).exists():
+        raise HTTPException(404, "项目不存在")
     try:
         items = payload.get("items")
         if not isinstance(items, list):
             raise ValueError("items 必须是数组")
-        return ai_review.apply_issue_batch(book_id, items)
+        try:
+            ms = _pipe(book_id).ms
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "项目不存在") from exc
+        return ai_review.apply_issue_batch(
+            book_id, items,
+            bool(payload.get("generate_missing", False)),
+            bool(payload.get("snapshot", True)),
+            ms=ms, fast_io=True,
+            strict_safety=bool(payload.get("strict_safety", True)))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/books/{book_id}/ai-review/dismiss")
+def dismiss_ai_review(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if not store.p_manuscript(book_id).exists():
+        raise HTTPException(404, "项目不存在")
+    issue_ids = payload.get("issue_ids")
+    if not isinstance(issue_ids, list):
+        raise HTTPException(400, "issue_ids 必须是数组")
+    try:
+        return ai_review.dismiss_issues(book_id, [str(x) for x in issue_ids])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/books/{book_id}/ai-review/groups")
+def grouped_ai_review(book_id: str) -> dict[str, Any]:
+    if not store.p_manuscript(book_id).exists():
+        raise HTTPException(404, "项目不存在")
+    try:
+        return ai_review.grouped_issues(book_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/books/{book_id}/ai-review/pending")
+def queue_ai_review_pending(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return ai_review.queue_pending_issue(
+            book_id,
+            str(payload.get("issue_id") or ""),
+            str(payload.get("text") or ""),
+            str(payload.get("mode") or "adopt"))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/books/{book_id}/ai-review/pending/{issue_id}")
+def unqueue_ai_review_pending(book_id: str, issue_id: str) -> dict[str, Any]:
+    try:
+        return ai_review.unqueue_pending_issue(book_id, issue_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/books/{book_id}/ai-review/pending/clear")
+def clear_ai_review_pending(book_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    try:
+        body = payload or {}
+        issue_ids = body.get("issue_ids")
+        if issue_ids is not None and not isinstance(issue_ids, list):
+            raise ValueError("issue_ids 必须是数组")
+        return ai_review.clear_pending_issues(book_id, issue_ids)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1360,6 +1434,81 @@ def convert_chinese_variant(book_id: str, req: ChineseVariantRequest) -> dict[st
         pass
     return {"ok": True, "variant": variant,
             "label": chinese.MODES[variant]["label"], "changed": changed}
+
+
+_EXPORT_JOBS_LOCK = threading.Lock()
+_EXPORT_JOBS: dict[str, dict[str, Any]] = {}
+
+
+def _export_job_snapshot(book_id: str) -> dict[str, Any]:
+    with _EXPORT_JOBS_LOCK:
+        job = _EXPORT_JOBS.get(book_id)
+        if job is None:
+            return {"state": "idle", "stage": "", "message": "", "percent": 0,
+                    "result": None, "error": None}
+        return dict(job)
+
+
+@app.post("/api/books/{book_id}/export-async")
+def export_async(book_id: str, req: ExportRequest) -> dict[str, Any]:
+    _pipe(book_id)  # validates the project before starting a thread
+    with _EXPORT_JOBS_LOCK:
+        current = _EXPORT_JOBS.get(book_id)
+        if current is not None and current.get("state") == "running":
+            return {"ok": True, **dict(current)}
+        _EXPORT_JOBS[book_id] = {
+            "state": "running", "stage": "building",
+            "message": "正在生成电子书文件…", "percent": 10,
+            "result": None, "error": None,
+        }
+
+    def progress_cb(stage: str, label: str, percent: int) -> None:
+        with _EXPORT_JOBS_LOCK:
+            job = _EXPORT_JOBS.get(book_id)
+            if job is None or job.get("state") != "running":
+                return
+            job["stage"] = stage
+            job["message"] = label
+            job["percent"] = int(percent)
+
+    def work() -> None:
+        try:
+            result = _pipe(book_id).export(
+                req.filename, req.include_image_appendix,
+                req.target_format, req.translator_info,
+                progress_cb=progress_cb)
+            with _EXPORT_JOBS_LOCK:
+                job = _EXPORT_JOBS.get(book_id) or {}
+                job.update({"state": "done", "stage": "done",
+                            "message": "导出完成", "percent": 100,
+                            "result": result, "error": None})
+                _EXPORT_JOBS[book_id] = job
+        except calibre.CalibreError as exc:
+            with _EXPORT_JOBS_LOCK:
+                job = _EXPORT_JOBS.get(book_id) or {}
+                job.update({"state": "error", "stage": "error",
+                            "message": str(exc), "error": str(exc),
+                            "result": None})
+                _EXPORT_JOBS[book_id] = job
+        except Exception as exc:  # noqa: BLE001 - surface any failure to the UI
+            with _EXPORT_JOBS_LOCK:
+                job = _EXPORT_JOBS.get(book_id) or {}
+                job.update({"state": "error", "stage": "error",
+                            "message": str(exc), "error": str(exc),
+                            "result": None})
+                _EXPORT_JOBS[book_id] = job
+
+    threading.Thread(target=work, daemon=True,
+                     name=f"export-{book_id}").start()
+    return {"ok": True, "state": "running", "stage": "building",
+            "message": "正在生成电子书文件…", "percent": 10}
+
+
+@app.get("/api/books/{book_id}/export-status")
+def export_status(book_id: str) -> dict[str, Any]:
+    if not store.p_manuscript(book_id).exists():
+        raise HTTPException(404, "项目不存在")
+    return _export_job_snapshot(book_id)
 
 
 @app.post("/api/books/{book_id}/export")
@@ -2598,6 +2747,7 @@ def pdf_ocr_start(req: PdfOcrStartRequest) -> dict[str, Any]:
             dpi=req.dpi,
             image_profile=req.image_profile,
             detect_spread=req.detect_spread,
+            use_mineru=req.use_mineru,
             preserve_pdf_layout=req.preserve_pdf_layout,
             ai_correct=req.ai_correct,
             ai_notes=req.ai_notes,

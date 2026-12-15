@@ -13,7 +13,7 @@ from ..config import Config
 from ..ocr.base import OcrEngine
 from ..ocr.paddle_v6 import PaddleV6Engine
 from ..ocr.reocr import reocr_low_confidence
-from ..parser.mineru import MineruResult, run_mineru
+from ..parser.mineru import MineruError, MineruResult, parse_middle_json, run_mineru
 from .fusion import fuse_page
 from .orphans import repeated_orphan_texts, resolve_orphans
 from .model import BookLayout, PageLayout
@@ -209,16 +209,43 @@ def build_layout(project_dir: str | Path, cfg: Config, *,
     if not pdf.is_file():
         raise FileNotFoundError(f"项目缺少 PDF: {pdf}")
 
+    errors: list[str] = []
     mineru: MineruResult | None = None
     if use_mineru and not all_cached:
-        if progress:
-            progress("MinerU 版面解析", 0, 1)
-        page_spec = f"1-{len(pages_meta)}" if max_pages else None
-        mineru = run_mineru(cfg.resolve(cfg.parser.cli), pdf, project / "mineru",
-                            tier=cfg.parser.tier, ocr_mode=cfg.parser.ocr_mode,
-                            pages=page_spec, home=cfg.resolve(cfg.parser.home))
-        if progress:
-            progress("MinerU 版面解析", 1, 1)
+        reused = False
+        if resume:
+            candidates = sorted((project / "mineru").glob("*.json"),
+                                key=lambda p: p.stat().st_mtime, reverse=True)
+            if candidates:
+                cand = candidates[0]
+                try:
+                    if cand.stat().st_mtime >= pdf.stat().st_mtime:
+                        mineru = parse_middle_json(cand)
+                        reused = True
+                        if progress:
+                            progress("MinerU 复用已有版面缓存", 1, 1)
+                except Exception:
+                    mineru = None
+                    reused = False
+        if not reused:
+            if progress:
+                progress("MinerU 版面解析", 0, 1)
+            page_spec = f"1-{len(pages_meta)}" if max_pages else None
+            try:
+                mineru = run_mineru(cfg.resolve(cfg.parser.cli), pdf, project / "mineru",
+                                    tier=cfg.parser.tier, ocr_mode=cfg.parser.ocr_mode,
+                                    pages=page_spec, home=cfg.resolve(cfg.parser.home),
+                                    timeout=float(cfg.parser.timeout_sec),
+                                    idle_timeout=float(cfg.parser.idle_timeout_sec))
+            except MineruError as exc:
+                if not use_ocr:
+                    raise
+                errors.append(f"MinerU 版面解析失败，已自动降级为纯 PP-OCRv6: {exc}")
+                if progress:
+                    progress("MinerU 不可用，已自动降级为纯 PP-OCRv6 识别", 1, 1)
+                mineru = None
+            if progress:
+                progress("MinerU 版面解析", 1, 1)
 
     own_engine = False
     if use_ocr and engine is None and not all_cached:
@@ -317,4 +344,5 @@ def build_layout(project_dir: str | Path, cfg: Config, *,
     return BuildResult(project_dir=project, layout=book, document_path=document_path,
                        mineru_json=mineru.json_path if mineru else None,
                        mineru_elapsed_sec=mineru.elapsed_sec if mineru else 0.0,
-                       reused_pages=reused_pages)
+                       errors=errors, reused_pages=reused_pages)
+

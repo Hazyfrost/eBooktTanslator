@@ -88,24 +88,30 @@ def term_coverage(ms: Manuscript, items: list[GlossaryEntry],
     checked_units = 0
     covered = 0
     code = languages.normalize_code(lang or getattr(ms, "source_language", "en"))
+    # Extract every translated unit's source/translation plain text ONCE, so the
+    # per-term loop below never re-walks the manuscript or re-renders slots.
+    translated_units = [
+        (u, u.source_plain(), u.translation_plain())
+        for u in ms.all_units() if u.translation is not None
+    ]
     for e in items:
         target = (e.target or "").strip()
         if not target:
             continue
         pat = term_pattern(e.source, code)
-        units = [u for u in ms.all_units()
-                 if u.translation is not None and pat.search(u.source_plain())]
+        units = [(u, src, plain) for (u, src, plain) in translated_units
+                 if pat.search(src)]
         if not units:
             continue
         checked_terms += 1
         checked_units += len(units)
-        for u in units:
-            if target in u.translation_plain():
+        for u, _src, plain in units:
+            if target in plain:
                 covered += 1
             else:
                 offenders.append({
                     "unit_id": u.unit_id, "source": e.source, "target": target,
-                    "preview": u.translation_plain()[:160],
+                    "preview": plain[:160],
                 })
     missed = checked_units - covered
     return {
@@ -139,14 +145,18 @@ def consistency_report(ms: Manuscript, items: list[GlossaryEntry],
 
     locked_violations: list[dict[str, str]] = []
     forbidden_hits: list[dict[str, str]] = []
+    # Cache each unit's source/translation plain text ONCE for the locked-term
+    # loop below, instead of re-rendering slots for every locked term.
+    units_cache = [(u, u.source_plain(), u.translation_plain())
+                   for u in ms.all_units()]
     for e in items:
         if e.status != "locked":
             continue
-        for u in ms.all_units():
-            plain = u.translation_plain()
+        pat = patterns[e.source]
+        for u, src, plain in units_cache:
             if not plain:
                 continue
-            if patterns[e.source].search(u.source_plain()) and e.target and e.target not in plain:
+            if pat.search(src) and e.target and e.target not in plain:
                 locked_violations.append({"unit_id": u.unit_id, "source": e.source, "target": e.target})
             for bad in e.forbidden:
                 if bad and bad in plain:

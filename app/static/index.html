@@ -527,14 +527,23 @@
               <button id="btnAiReviewExpand" class="mini ai-review-expand" type="button">放大</button>
               <button id="btnAiReviewCancel" class="mini" type="button" hidden>停止审阅</button>
             </div>
-            <button id="btnAiAdoptAll" class="btn ai-adopt-all" type="button" hidden>一键接受全部建议</button>
+            <button id="btnAiAdoptAll" class="btn ai-adopt-all" type="button" hidden>一键接受高置信建议</button>
             <div id="aiReviewFilters" class="ai-review-filters" hidden>
               <button type="button" data-review-filter="manual">需人工 0</button>
               <button type="button" data-review-filter="auto">可自动 0</button>
+              <button type="button" data-review-filter="groups">按词条分组 0</button>
               <button type="button" data-review-filter="all">全部 0</button>
             </div>
             <div id="aiReviewFilterEmpty" class="cap" hidden></div>
             <div id="aiReviewIssues" class="ai-review-issues"></div>
+            <div id="aiQueueBar" class="ai-queue-bar" hidden>
+              <span id="aiQueueCount" class="ai-queue-count">待应用 0 条</span>
+              <span id="aiQueueHint" class="cap ai-queue-hint">点击「采纳建议」即入队，满 8 条自动应用最早的 5 条（保留最新 3 条可撤销）</span>
+              <span id="aiQueueSpinner" class="et-spinner" hidden></span>
+              <span id="aiQueueMsg" class="cap ai-queue-msg"></span>
+              <button id="btnAiQueueFlush" class="mini" type="button">立即应用全部 (0)</button>
+              <button id="btnAiQueueClear" class="mini" type="button">清空</button>
+            </div>
           </div>
           <div id="aiEditOverlay" class="ai-edit-overlay" hidden>
             <div class="ai-edit-card">
@@ -1136,9 +1145,10 @@
             <div>
               <label class="lbl">渲染 DPI</label>
               <select id="ocrDpi">
-                <option value="300">300 DPI</option>
-                <option value="400" selected>400 DPI（推荐）</option>
-                <option value="600">600 DPI</option>
+                <option value="250" selected>250 DPI（快速均衡，推荐）</option>
+                <option value="300">300 DPI（高清）</option>
+                <option value="400">400 DPI（古籍小字）</option>
+                <option value="600">600 DPI（超清）</option>
               </select>
             </div>
             <div>
@@ -1151,6 +1161,7 @@
             </div>
           </div>
           <label class="check"><input id="ocrSpread" type="checkbox" checked/> 自动检测双页扫描并中缝切分</label>
+          <label class="check"><input id="ocrUseMineru" type="checkbox"/> 启用 MinerU 复杂版面解析（多栏/表格/公式；普通书籍关闭更快）</label>
           <label class="check"><input id="ocrPreserveLayout" type="checkbox"/> 保留原书翻页分隔与印刷页码</label>
           <label class="check"><input id="ocrAiCorrect" type="checkbox"/> 启用 AI 段落校对（沿用当前模型）</label>
           <label class="check"><input id="ocrAiNotes" type="checkbox"/> 启用 AI 注释候选对齐（沿用当前模型）</label>
@@ -1188,7 +1199,10 @@
       <section class="panel" id="ocrProgressPanel" hidden>
         <h2>当前识别进度 <span id="ocrStageLabel" class="tag">待命</span></h2>
         <div class="pbar"><div id="ocrProgressBar" class="pbar-in" style="width:0%"></div></div>
-        <div id="ocrProgressText" class="hint" style="margin-top:8px"></div>
+        <div class="ocr-progress-meta">
+          <div id="ocrProgressText" class="hint"></div>
+          <span id="ocrEtaText" class="hint"></span>
+        </div>
         <pre id="ocrLogs" class="hint" style="max-height:200px;overflow:auto;background:var(--surface-muted);padding:10px;border-radius:8px;margin-top:10px;white-space:pre-wrap"></pre>
       </section>
       <section class="panel">
@@ -1381,8 +1395,16 @@
     <button id="btnAiUnitClose" class="ai-unit-close" type="button" aria-label="关闭">×</button>
     <h3>原文段落</h3>
     <div id="aiUnitMeta" class="cap"></div>
-    <div class="ai-unit-section"><div class="ai-unit-label">原文</div><div id="aiUnitSource" class="ai-unit-text"></div></div>
-    <div class="ai-unit-section"><div class="ai-unit-label">译文</div><div id="aiUnitTranslation" class="ai-unit-text"></div></div>
+    <div class="ai-unit-section">
+      <div class="ai-unit-head-row"><div class="ai-unit-label">原文</div>
+        <button id="btnCopyAiUnitSource" class="mini ai-unit-copy" type="button">复制</button></div>
+      <textarea id="aiUnitSource" class="ai-unit-text ai-unit-box" rows="4" readonly></textarea>
+    </div>
+    <div class="ai-unit-section">
+      <div class="ai-unit-head-row"><div class="ai-unit-label">译文</div>
+        <button id="btnCopyAiUnitTranslation" class="mini ai-unit-copy" type="button">复制</button></div>
+      <textarea id="aiUnitTranslation" class="ai-unit-text ai-unit-box" rows="4" readonly></textarea>
+    </div>
   </div>
 </div>
 <div id="dictPopup" class="dict-popup" hidden>

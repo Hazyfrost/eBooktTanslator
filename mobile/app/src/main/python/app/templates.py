@@ -16,9 +16,11 @@ a report attachment. Template text only ever reaches the system prompt.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
+import threading
 from datetime import datetime
 from typing import Any
 
@@ -123,6 +125,20 @@ BUILTINS: tuple[dict[str, Any], ...] = (
 NEWER_BUILTIN_IDS = frozenset({"tpl-popular", "tpl-popsci"})
 
 
+# Every read-modify-write of templates.json holds this lock. Sync endpoints run
+# on FastAPI's threadpool, so a drag-reorder racing a studio merge used to drop
+# one side's change silently. Re-entrant: writers call load()/save_template().
+LOCK = threading.RLock()
+
+
+def locked(fn: Any) -> Any:
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -137,6 +153,7 @@ def _blank() -> dict[str, Any]:
             "requirements": [], "templates": [], "bindings": {}}
 
 
+@locked
 def load() -> dict[str, Any]:
     data = store.read_json(config.TEMPLATES_FILE, {})
     if not isinstance(data, dict):
@@ -399,6 +416,7 @@ def effective(template_id: str, data: dict[str, Any] | None = None) -> dict[str,
     }
 
 
+@locked
 def backfill_requirements() -> int:
     """One-time: rescue requirements already typed into existing projects.
 
@@ -509,6 +527,7 @@ def _snapshot(t: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@locked
 def save_template(payload: dict[str, Any]) -> dict[str, Any]:
     data = load()
     tpl_id = str(payload.get("id", "") or "").strip()
@@ -584,6 +603,7 @@ def save_template(payload: dict[str, Any]) -> dict[str, Any]:
             "template": effective(tpl_id)}
 
 
+@locked
 def undo_template(template_id: str) -> dict[str, Any]:
     """Restore the snapshot saved immediately before the latest modification."""
     data = load()
@@ -698,6 +718,7 @@ def _pair_is_en_to_zh(source_lang: str, target_lang: str) -> bool:
     return _is_chinese_variant(dst)
 
 
+@locked
 def merge_templates(source_id: str, target_id: str,
                     source_lang: str = "", target_lang: str = "zh-Hans") -> dict[str, Any]:
     """Merge template A's content into template B; both remain in the library.
@@ -820,6 +841,7 @@ def merge_templates(source_id: str, target_id: str,
             "template": saved.get("template") or effective(target_id, data)}
 
 
+@locked
 def reorder_templates(ids: list[str]) -> dict[str, Any]:
     """Persist the library order after a drag-and-drop reorder."""
     data = load()
@@ -842,6 +864,7 @@ def reorder_templates(ids: list[str]) -> dict[str, Any]:
     return {"ok": True, "ids": [str(t.get("id", "")) for t in ordered]}
 
 
+@locked
 def delete_template(template_id: str) -> dict[str, Any]:
     data = load()
     index = _by_id(data)
@@ -868,6 +891,7 @@ def requirements() -> list[dict[str, Any]]:
     return [r for r in data["requirements"] if isinstance(r, dict)][-MAX_REQUIREMENTS:]
 
 
+@locked
 def record_requirement(text: str, book_id: str = "", title: str = "",
                        settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """Save a distinct set of user requirements; duplicates only get a new date."""
@@ -901,6 +925,7 @@ def find_requirement(req_id: str) -> dict[str, Any] | None:
                  if isinstance(r, dict) and r.get("id") == req_id), None)
 
 
+@locked
 def template_from_requirement(req_id: str, name: str = "", kind: str = "custom",
                               parent: str = "") -> dict[str, Any]:
     rec = find_requirement(req_id)
@@ -916,6 +941,7 @@ def template_from_requirement(req_id: str, name: str = "", kind: str = "custom",
                           "notes": "由翻译要求历史固定而来，可继续细分为人物／流派模板。"})
 
 
+@locked
 def delete_requirement(req_id: str) -> dict[str, Any]:
     data = load()
     before = len(data["requirements"])
@@ -937,6 +963,7 @@ def binding(book_id: str) -> dict[str, Any]:
             "updated_at": str(b.get("updated_at", "") or "")}
 
 
+@locked
 def bind(book_id: str, template_id: str = "", reference_ids: list[str] | None = None,
          apply_fields_now: bool = False) -> dict[str, Any]:
     data = load()
@@ -993,6 +1020,7 @@ def draft(book_id: str) -> dict[str, Any]:
     return {"fields": fields, "updated_at": str(data.get("updated_at", "") or "")}
 
 
+@locked
 def save_draft(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Store the temporary template for one book. Not a global template yet."""
     fields = normalize_fields(payload.get("fields") if isinstance(payload, dict) else payload)
@@ -1001,6 +1029,7 @@ def save_draft(book_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "draft": draft(book_id)}
 
 
+@locked
 def clear_draft(book_id: str) -> dict[str, Any]:
     path = store.p_template_draft(book_id)
     try:
@@ -1010,6 +1039,7 @@ def clear_draft(book_id: str) -> dict[str, Any]:
     return {"ok": True, "draft": draft(book_id)}
 
 
+@locked
 def pin_draft(book_id: str, name: str = "", kind: str = "custom",
               parent: str = "", bind_book: bool = True) -> dict[str, Any]:
     """Fix the book's temporary template as a reusable global template."""

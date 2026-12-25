@@ -157,6 +157,24 @@ def _pipe(book_id: str) -> Pipeline:
         return pipe
 
 
+def _require_idle_for_export(book_id: str) -> None:
+    """Export reads the cached Pipeline and rewrites report.json; doing that
+    while a run writes the manuscript produced half-old/half-new books."""
+    with _lock:
+        busy = bool(_running.get(book_id) or _trial_running.get(book_id))
+        cleaning = _hard_cleanup.get(book_id) == "pending"
+    if busy:
+        raise HTTPException(409, "该书正在翻译或试译中，请先暂停或等待完成后再导出")
+    if cleaning:
+        raise HTTPException(409, "正在彻底取消并清理译文，请稍后再导出")
+
+
+def _export_running(book_id: str) -> bool:
+    with _EXPORT_JOBS_LOCK:
+        job = _EXPORT_JOBS.get(book_id)
+        return bool(job and job.get("state") == "running")
+
+
 def _forget_pipe(book_id: str) -> None:
     with _lock:
         _PIPE_CACHE.pop(book_id, None)
@@ -489,9 +507,53 @@ def upload(file: UploadFile = File(...)) -> dict[str, Any]:
     if not formats.detect(filename):
         raise HTTPException(400, f"不支持 {Path(filename).suffix or '(无扩展名)'}；"
                                  f"目前支持：{_supported_hint()}")
-    dest = config.UPLOADS_DIR / Path(filename).name
-    dest.write_bytes(file.file.read())
+    try:
+        dest = _store_upload(file, Path(filename).name)
+    except ValueError as exc:
+        raise HTTPException(413, str(exc)) from exc
     return {"path": str(dest), "filename": file.filename}
+
+
+MAX_UPLOAD_MB = int(os.environ.get("ET_MAX_UPLOAD_MB", "2048") or 2048)
+
+
+def _store_upload(file: UploadFile, name: str) -> Path:
+    """Stream an upload to disk under a content-hash folder.
+
+    Uploads used to land at uploads/<name> after being read fully into memory:
+    two different books with the same file name overwrote each other (even
+    while one was being imported), and a large scanned PDF could exhaust RAM on
+    Android. The original file name is kept because the book id derives from it.
+    """
+    import hashlib
+    import uuid as _uuid
+    limit = MAX_UPLOAD_MB * 1024 * 1024
+    config.UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = config.UPLOADS_DIR / f".incoming-{_uuid.uuid4().hex}"
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with tmp.open("wb") as out:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > limit:
+                    raise ValueError(f"文件超过 {MAX_UPLOAD_MB} MB 上限（可用 ET_MAX_UPLOAD_MB 调整）")
+                digest.update(chunk)
+                out.write(chunk)
+        folder = config.UPLOADS_DIR / digest.hexdigest()[:16]
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / name
+        if dest.exists() and dest.stat().st_size == size:
+            tmp.unlink(missing_ok=True)  # identical re-upload: reuse
+        else:
+            os.replace(tmp, dest)
+        return dest
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
 
 
 def _translated_book_title(ms: Any) -> str:
@@ -825,17 +887,30 @@ def trial(book_id: str, req: TrialRequest) -> dict[str, Any]:
     _require_pdf_quality(book_id)   # a bad text layer is the more fundamental block
     _require_confirmed(book_id)
     _require_live_model()
-    pipe = _pipe(book_id)
-    _check_source_language(book_id, pipe)
+    _check_source_language(book_id, _pipe(book_id))
     with _lock:
+        if _hard_cleanup.get(book_id) == "pending":
+            raise HTTPException(409, "正在彻底取消上一次翻译并清理产物，请稍后再试译")
         if _running.get(book_id) or _trial_running.get(book_id):
             raise HTTPException(409, "该书正在翻译中，请等待当前任务结束后再试译")
+        if _export_running(book_id):
+            raise HTTPException(409, "正在导出这本书，请等导出完成后再试译")
         _trial_running[book_id] = True
         flag = threading.Event()
         _trial_cancels[book_id] = flag
+    # A private Pipeline, like translate(): the cached one is shared with
+    # export/search/review requests, and re-pointing its adapter's cancel flag
+    # (or reset()-ing an abort) leaked the trial's state into them.
+    try:
+        pipe = Pipeline(book_id)
+    except Exception as exc:
+        with _lock:
+            _trial_running[book_id] = False
+            _trial_cancels.pop(book_id, None)
+        if isinstance(exc, LLMError):
+            raise HTTPException(400, str(exc)) from exc
+        raise
     pipe.adapter.cancel = flag.is_set
-    if hasattr(pipe.adapter, "reset"):
-        pipe.adapter.reset()  # clear a previous pause's aborted flag
     limit = max(1, min(50, int(req.limit or 3)))
     started = time.monotonic()
     task: dict[str, Any] = {
@@ -896,6 +971,8 @@ def translate(book_id: str, req: TranslateRequest) -> dict[str, Any]:
             raise HTTPException(409, "正在彻底取消上一次翻译并清理产物，请稍后再开始")
         if _running.get(book_id) or _trial_running.get(book_id):
             raise HTTPException(409, "该书正在翻译或试译中")
+        if _export_running(book_id):
+            raise HTTPException(409, "正在导出这本书，请等导出完成后再开始翻译")
         _running[book_id] = True
         flag = threading.Event()
         _cancels[book_id] = flag
@@ -976,12 +1053,23 @@ def cancel_translate(book_id: str) -> dict[str, Any]:
 def _hard_cancel_cleanup(book_id: str) -> None:
     """Wait for the worker to stop, then erase every translation product."""
     try:
+        running = True
         for _ in range(360):
             with _lock:
                 running = bool(_running.get(book_id) or _trial_running.get(book_id))
             if not running:
                 break
             time.sleep(0.5)
+        if running:
+            # The worker ignored the abort for 3 minutes. Deleting now would
+            # race with its writes (and products would reappear), so stop here.
+            with _lock:
+                _hard_cleanup[book_id] = "failed"
+            task = store.load_task(book_id)
+            task.update({"message": "彻底取消失败：翻译任务 3 分钟内没有停下，未删除任何译文。"
+                                    "请等任务停止后再点「彻底取消」。"})
+            store.save_task(book_id, task)
+            return
         pipe = _pipe(book_id)
         pipe.clear_translation_products()
         try:
@@ -1549,6 +1637,7 @@ def _export_job_snapshot(book_id: str) -> dict[str, Any]:
 @app.post("/api/books/{book_id}/export-async")
 def export_async(book_id: str, req: ExportRequest) -> dict[str, Any]:
     _pipe(book_id)  # validates the project before starting a thread
+    _require_idle_for_export(book_id)
     with _EXPORT_JOBS_LOCK:
         current = _EXPORT_JOBS.get(book_id)
         if current is not None and current.get("state") == "running":
@@ -1610,6 +1699,7 @@ def export_status(book_id: str) -> dict[str, Any]:
 
 @app.post("/api/books/{book_id}/export")
 def export(book_id: str, req: ExportRequest) -> dict[str, Any]:
+    _require_idle_for_export(book_id)
     try:
         return _pipe(book_id).export(req.filename, req.include_image_appendix,
                                      req.target_format, req.translator_info)

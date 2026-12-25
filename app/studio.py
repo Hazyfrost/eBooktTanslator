@@ -1490,6 +1490,7 @@ def _merge_v3_profiles(target: dict[str, Any], learned: dict[str, Any],
     return template_learner.clean_v3_profile(profile) or profile
 
 
+@templates.locked
 def merge_into_template(sid: str, template_id: str) -> dict[str, Any]:
     """Append one learned session to an existing template without replacing it."""
     session = load(sid)

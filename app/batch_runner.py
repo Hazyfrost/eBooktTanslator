@@ -435,8 +435,13 @@ def execute_dynamic_batch(
     sleep_fn: Callable[[float], None] = time.sleep,
     max_transient_retries: int = 2,
     local_bisect: bool = False,
+    redo_fn: Callable[[Any, str], bool] | None = None,
 ) -> dict[str, Any]:
-    """Execute one batch with capacity/transient classification and bisection."""
+    """Execute one batch with capacity/transient classification and bisection.
+
+    ``redo_fn(unit, text)`` may turn down one unit's text; that unit alone is
+    then requested again through ``single_fetch_fn``.
+    """
     payloads: list[tuple[Any, dict[str, Any]]] = []
     shared_results: list[Any] = []
     errors: list[str] = []
@@ -573,10 +578,16 @@ def execute_dynamic_batch(
             sleep_fn(min(8.0, 0.5 * (2 ** (transient_attempts - 1))))
 
         if mapping is not None:
+            redo: list[Any] = []
             for idx, unit in enumerate(sub_units):
+                if redo_fn is not None and redo_fn(unit, mapping[str(idx)]):
+                    redo.append(unit)
+                    continue
                 _commit(unit, {"translation": mapping[str(idx)]})
             if controller is not None:
                 controller.record_success()
+            for unit in redo:
+                _single_fallback(unit)
             return
 
         # Content policy failure: split immediately with ZERO batch retries.

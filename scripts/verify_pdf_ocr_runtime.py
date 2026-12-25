@@ -251,7 +251,7 @@ def t_routes() -> None:
     from fastapi.testclient import TestClient
     import app.main as main
 
-    client = TestClient(main.app)
+    client = TestClient(main.app, base_url="http://127.0.0.1")
 
     r = client.get("/api/pdf-ocr/runtime")
     assert_true(r.status_code == 200, f"GET /api/pdf-ocr/runtime -> {r.status_code}")

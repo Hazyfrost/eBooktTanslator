@@ -482,8 +482,13 @@ def _xhtml(title: str, body: str, extra_ns: bool = True) -> str:
 
 
 def build_epub(pages: list[WebPage], title: str = "", author: str = "",
-               out_path: Path | None = None, delay: float = DELAY_SEC) -> Path:
-    """Assemble the fetched pages into a valid EPUB 3 (with real note links)."""
+               out_path: Path | None = None, delay: float = DELAY_SEC,
+               local_images: dict[str, bytes] | None = None) -> Path:
+    """Assemble the fetched pages into a valid EPUB 3 (with real note links).
+
+    ``local_images`` maps names already used in the blocks (``images/x.jpg``) to
+    their bytes, for callers that have the pictures at hand.
+    """
     pages = [page for page in pages if page.include and page.blocks]
     if not pages:
         raise ValueError("没有可导入的正文页面")
@@ -493,7 +498,7 @@ def build_epub(pages: list[WebPage], title: str = "", author: str = "",
     book_title = title or pages[0].title or "Web book"
 
     image_files: dict[str, str] = {}      # url -> "images/imgN.ext"
-    image_blobs: list[tuple[str, bytes]] = []
+    image_blobs: list[tuple[str, bytes]] = list((local_images or {}).items())
     chapter_docs: list[tuple[str, str, str]] = []
     note_rows: list[tuple[str, int, int, str]] = []   # chapter, local ref, number, text
     note_number = 0

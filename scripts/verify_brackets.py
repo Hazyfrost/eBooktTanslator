@@ -172,7 +172,7 @@ def main() -> int:
     src = build_epub(TMP / "book.epub")
     from fastapi.testclient import TestClient
     from app.main import app
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
     r = client.post("/api/import", json={"path": str(src)})
     check(r.status_code == 200, "样例书导入成功")
     book = r.json()["book_id"]

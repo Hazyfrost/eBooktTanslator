@@ -56,7 +56,7 @@ def test_status() -> None:
     try:
         from fastapi.testclient import TestClient  # noqa: WPS433
 
-        client = TestClient(main.app)
+        client = TestClient(main.app, base_url="http://127.0.0.1")
         resp = client.get("/api/status")
         check(resp.status_code == 200, f"/api/status -> {resp.status_code}")
         payload = resp.json()

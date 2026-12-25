@@ -602,6 +602,41 @@ def _group_close_y_lines(lines: list[dict[str, Any]], body_size: float) -> list[
     return groups
 
 
+def _merge_rows(groups: list[list[dict[str, Any]]],
+                glossary_rows: set[int] | None = None) -> list[dict[str, Any]]:
+    """Join the pieces of each visual row, left to right, into one line."""
+    glossary_rows = glossary_rows or set()
+    merged_col: list[dict[str, Any]] = []
+    for gi, g in enumerate(groups):
+        if len(g) == 1:
+            merged_col.append(g[0])
+            continue
+        first = g[0]
+        merged_text_parts: list[str] = []
+        merged_spans: list[dict[str, Any]] = []
+        for k, ln in enumerate(g):
+            if k > 0:
+                merged_text_parts.append(" ")
+                merged_spans.append({"text": " ", "size": first["size"], "flags": 0,
+                                     "bbox": (0, 0, 0, 0), "origin": (0, 0)})
+            merged_text_parts.append(ln["text"])
+            merged_spans.extend(ln["spans"])
+        x0 = min(ln["bbox"][0] for ln in g)
+        y0 = min(ln["bbox"][1] for ln in g)
+        x1 = max(ln["bbox"][2] for ln in g)
+        y1 = max(ln["bbox"][3] for ln in g)
+        merged_col.append({
+            "text": "".join(merged_text_parts),
+            "bbox": (x0, y0, x1, y1),
+            "size": first["size"],
+            "bold": first["bold"],
+            "spans": merged_spans,
+            "dir": first["dir"],
+            "_glossary": gi in glossary_rows,
+        })
+    return merged_col
+
+
 def _detect_glossary_rows(groups: list[list[dict[str, Any]]], body_size: float) -> set[int]:
     """Return indices of groups that look like glossary/abbreviation rows.
 
@@ -674,8 +709,12 @@ def _mode_left(lines: list[dict[str, Any]], body_size: float) -> float:
 # ---------- Per-page structure extraction ----------
 
 def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
-                            toc_map: dict[int, list[tuple[int, str]]]) -> str:
-    """Extract one clean page into unwrapped Markdown with headings/footnotes."""
+                            toc_map: dict[int, list[tuple[int, str]]],
+                            figures: list[tuple[Any, str]] | None = None) -> str:
+    """Extract one clean page into unwrapped Markdown with headings/footnotes.
+
+    ``figures`` are ``(bbox, markdown line)`` pairs placed at their height.
+    """
     ph = float(page.rect.height or 1.0)
     pw = float(page.rect.width or 1.0)
     body_size = float(stats.get("body_size") or 0.0)
@@ -983,40 +1022,16 @@ def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
         right = [ln for ln in col_lines if (ln["bbox"][0] + ln["bbox"][2]) / 2.0 >= center]
         left.sort(key=lambda x: (x["bbox"][1], x["bbox"][0]))
         right.sort(key=lambda x: (x["bbox"][1], x["bbox"][0]))
+        # Justified narrow columns have gaps wide enough for the extractor to cut
+        # one row into several pieces; each piece used to become a paragraph.
+        left = _merge_rows(_group_close_y_lines(left, body_size))
+        right = _merge_rows(_group_close_y_lines(right, body_size))
     else:
         # Group close-Y lines left-to-right so TOC rows and clause-number rows
         # merge on ONE line in reading order.
         groups = _group_close_y_lines(col_lines, body_size)
         glossary_group_indices = _detect_glossary_rows(groups, body_size)
-        merged_col: list[dict[str, Any]] = []
-        for gi, g in enumerate(groups):
-            if len(g) == 1:
-                merged_col.append(g[0])
-                continue
-            first = g[0]
-            merged_text_parts: list[str] = []
-            merged_spans: list[dict[str, Any]] = []
-            for k, ln in enumerate(g):
-                if k > 0:
-                    merged_text_parts.append(" ")
-                    merged_spans.append({"text": " ", "size": first["size"], "flags": 0,
-                                         "bbox": (0, 0, 0, 0), "origin": (0, 0)})
-                merged_text_parts.append(ln["text"])
-                merged_spans.extend(ln["spans"])
-            x0 = min(ln["bbox"][0] for ln in g)
-            y0 = min(ln["bbox"][1] for ln in g)
-            x1 = max(ln["bbox"][2] for ln in g)
-            y1 = max(ln["bbox"][3] for ln in g)
-            merged_col.append({
-                "text": "".join(merged_text_parts),
-                "bbox": (x0, y0, x1, y1),
-                "size": first["size"],
-                "bold": first["bold"],
-                "spans": merged_spans,
-                "dir": first["dir"],
-                "_glossary": gi in glossary_group_indices,
-            })
-        col_lines = merged_col
+        col_lines = _merge_rows(groups, glossary_group_indices)
 
     # Merge banners into the ordered stream by Y band
     ordered: list[dict[str, Any]] = []
@@ -1044,6 +1059,9 @@ def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
         for ri, ln in enumerate(right):
             if ri not in emitted_right:
                 ordered.append(ln)
+    elif two_col:
+        # No full-width line on the page: read the left column, then the right.
+        ordered = left + right
     else:
         ordered.extend(col_lines)
         if banners:
@@ -1087,6 +1105,26 @@ def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
 
     ordered = _fold_micro_superscripts(ordered)
 
+    # Slot each figure before the first line below its top edge, staying in the
+    # figure's own column on a two-column page.
+    for fig_box, fig_line in reversed(figures or []):
+        fx = (fig_box[0] + fig_box[2]) / 2.0
+        wide = (fig_box[2] - fig_box[0]) >= pw * 0.6
+        pos = None
+        last_same = -1
+        for oi, ln in enumerate(ordered):
+            bx0, by0, bx1, _by1 = ln["bbox"]
+            same = (not two_col or wide
+                    or ((bx0 + bx1) / 2.0 < center) == (fx < center))
+            if not same:
+                continue
+            last_same = oi
+            if by0 >= fig_box[1]:
+                pos = oi
+                break
+        ordered.insert(pos if pos is not None else last_same + 1,
+                       {"_figure": fig_line, "text": fig_line, "bbox": tuple(fig_box)[:4]})
+
     # Now unwrap into paragraphs / headings / lists
     toc_entries = toc_map.get(idx + 1, [])
     toc_norms = {norm for _, norm in toc_entries}
@@ -1097,6 +1135,8 @@ def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
     prev_line: dict[str, Any] | None = None
     prev_was_heading = False
 
+    held_figures: list[str] = []  # met mid-paragraph: shown right after it
+
     def _flush_para() -> None:
         nonlocal cur_para, prev_line
         if cur_para:
@@ -1105,6 +1145,8 @@ def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
                 joined = _join_wrapped(joined, frag)
             out_blocks.append(joined.strip())
             cur_para = []
+        out_blocks.extend(held_figures)
+        held_figures.clear()
         prev_line = None
 
     col_left_support: dict[str, int] = {"L": 0, "R": 0, "S": 0}
@@ -1178,6 +1220,13 @@ def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
         return "".join(parts)
 
     for ln in ordered:
+        if ln.get("_figure"):
+            if cur_para and not _ends_terminal(cur_para[-1]):
+                held_figures.append(ln["_figure"])
+            else:
+                _flush_para()
+                out_blocks.append(ln["_figure"])
+            continue
         txt_raw = ln["text"].strip()
         if not txt_raw:
             continue
@@ -1320,9 +1369,15 @@ def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
         for frag in cur_para[1:]:
             joined = _join_wrapped(joined, frag)
         joined = joined.strip()
+        # A sentence that runs on to the next page must stay the last block, or
+        # the caller cannot join it: its figures go in front.
+        if held_figures and not _ends_terminal(joined):
+            out_blocks.extend(held_figures)
+            held_figures.clear()
         if joined:
             out_blocks.append(joined)
         cur_para = []
+    out_blocks.extend(held_figures)
 
     # Append footnotes at bottom
     for marker, note_text in footnotes:
@@ -1336,7 +1391,9 @@ def _extract_page_structure(page: Any, idx: int, stats: dict[str, Any],
 # ---------- Public entry point ----------
 
 def extract_structured_pages(pdf_path: Path, page_indices: list[int],
-                             clean_fn: Callable[[str], bool]) -> dict[int, str]:
+                             clean_fn: Callable[[str], bool],
+                             figures_fn: Callable[[Any, int], list[tuple[Any, str]]] | None = None,
+                             ) -> dict[int, str]:
     """Extract structured Markdown text for the given pages.
 
     Only pages whose raw text passes ``clean_fn`` and whose PUA/replacement-char
@@ -1391,8 +1448,14 @@ def extract_structured_pages(pdf_path: Path, page_indices: list[int],
                 page = doc[idx]
             except Exception:
                 continue
+            figs: list[tuple[Any, str]] = []
+            if figures_fn is not None:
+                try:
+                    figs = figures_fn(page, idx)
+                except Exception:
+                    figs = []  # a figure problem must not cost the page its text
             try:
-                md = _extract_page_structure(page, idx, stats, toc_map)
+                md = _extract_page_structure(page, idx, stats, toc_map, figs)
             except Exception:
                 md = ""
             if md.strip():

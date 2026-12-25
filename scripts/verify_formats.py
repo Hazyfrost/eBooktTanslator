@@ -293,7 +293,7 @@ def api_checks(files: dict[str, Path]) -> None:
     print("\n---------- API ----------")
     from fastapi.testclient import TestClient
     from app.main import app
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
 
     status = client.get("/api/status").json()
     keys = [x["key"] for x in status.get("formats", [])]

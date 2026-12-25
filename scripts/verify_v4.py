@@ -30,7 +30,7 @@ from scripts.make_sample_epub import build as build_epub  # noqa: E402
 
 FAILURES: list[str] = []
 TMP = Path(tempfile.mkdtemp(prefix="et-v4-files-"))
-client = TestClient(app)
+client = TestClient(app, base_url="http://127.0.0.1")
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==")
 

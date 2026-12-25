@@ -134,7 +134,7 @@ def main() -> int:
         check("diagram" in all_text or "image" in all_text, "图片段落保留")
 
         print("---------- 3. 接口与界面 ----------")
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1")
         r = client.post("/api/web-book/discover", json={"url": index_url, "use_model": False})
         check(r.status_code == 200 and len(r.json().get("items") or []) == 5,
               f"识别接口返回五个页面：{r.text[:120]}")

@@ -62,7 +62,7 @@ def check(ok: bool, label: str) -> None:
 
 def main() -> int:
     from app.main import app
-    tc = TestClient(app)
+    tc = TestClient(app, base_url="http://127.0.0.1")
     src = _tmp / "live_packing.txt"
     src.write_text("A short heading about method.\n\n"
                    "A second short paragraph.\n\n"

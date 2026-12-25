@@ -29,7 +29,7 @@ from app.schemas import TranslationSettings  # noqa: E402
 
 FAILURES: list[str] = []
 TMP = Path(tempfile.mkdtemp(prefix="et-parallel-files-"))
-client = TestClient(app)
+client = TestClient(app, base_url="http://127.0.0.1")
 
 CONTAINER = """<?xml version="1.0" encoding="utf-8"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">

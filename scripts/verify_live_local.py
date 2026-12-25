@@ -106,7 +106,7 @@ def main() -> int:
     port = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{port}/v1"
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
     try:
         r = client.post("/api/connection", json={
             "provider": "custom", "base_url": base, "api_key": "sk-local-test",

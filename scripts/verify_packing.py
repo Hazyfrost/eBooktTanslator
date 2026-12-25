@@ -30,7 +30,7 @@ from app.schemas import GlossaryEntry, TranslationSettings  # noqa: E402
 
 FAILURES: list[str] = []
 TMP = Path(tempfile.mkdtemp(prefix="et-packing-files-"))
-client = TestClient(app)
+client = TestClient(app, base_url="http://127.0.0.1")
 
 
 def check(ok: bool, label: str) -> None:

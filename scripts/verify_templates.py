@@ -428,7 +428,7 @@ def api_and_ui_checks(bid: str, rid: str) -> None:
     print("\n---------- REST API 与界面规范 ----------")
     from fastapi.testclient import TestClient
     from app.main import app
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
 
     st = client.get("/api/status")
     check(st.status_code == 200 and st.json().get("templates_enabled") is True,

@@ -432,7 +432,7 @@ def ui_checks() -> None:
 
 
 def main() -> int:
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
     language_checks()
     language_books(client)
     pdf_checks(client)

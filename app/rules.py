@@ -397,6 +397,47 @@ def untranslated_spans(source: str, translation: str,
     return out[:5]
 
 
+_CITATION_HINT_RE = re.compile(
+    r"\b(?:1[5-9]|20)\d\d\b|\bpp?\.\s*\d|\bvols?\.|\beds?\.|\btrans\.|\bpress\b"
+    r"|\bisbn\b|\bdoi\b|https?://|\bibid\b|\bet al\.", re.I)
+_SCRIPT_LETTER_RE = {
+    "latin": re.compile(r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff]"),
+    "han": re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]"),
+    "cyrillic": re.compile(r"[\u0400-\u052f]"),
+}
+
+
+def is_untranslated_copy(source: str, translation: str, lang: str = "en",
+                         target_lang: str = "zh-Hans") -> bool:
+    """True when a whole paragraph came back in the source language.
+
+    Meant to decide whether one more request is worth it, so it stays quiet for
+    text that is normally kept: short labels and names, and bibliography entries.
+    """
+    src, dst = _norm(source), _norm(translation)
+    if not src or not dst:
+        return False
+    if languages.is_chinese_variant(lang) and languages.is_chinese_variant(target_lang):
+        return False  # script conversion may legitimately change nothing
+    src_script, tgt_script = _source_script(lang), _target_script(target_lang)
+    if src_script in ("latin", "cyrillic"):
+        if len(src) < 25 or len(src.split()) < 5:
+            return False
+    elif len(src) < 12:
+        return False
+    if len({m.group(0).lower() for m in _CITATION_HINT_RE.finditer(source)}) >= 2:
+        return False
+    if dst == src:
+        return True
+    letter = _SCRIPT_LETTER_RE.get(src_script)
+    if letter is None or _same_script(src_script, tgt_script) or (
+            src_script == "han" and tgt_script == "ja"):
+        return False
+    letters = [c for c in dst if c.isalpha()]
+    kept = sum(1 for c in letters if letter.match(c))
+    return len(dst) >= len(src) * 0.6 and kept >= len(letters) * 0.85
+
+
 PHRASE_RE = re.compile(r"[A-Za-z][A-Za-z’'\-]*(?:\s+[A-Za-z][A-Za-z’'\-]*){1,}")
 
 

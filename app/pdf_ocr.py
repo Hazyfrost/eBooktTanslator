@@ -566,6 +566,20 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
         pass
 
 
+def _page_list(pages: list[int], limit: int = 30) -> str:
+    return "、".join(str(p) for p in pages[:limit]) + ("…" if len(pages) > limit else "")
+
+
+def _missing_pages_note(job: dict[str, Any]) -> str:
+    """Lost pages belong in the headline, not only in the log."""
+    note = ""
+    if job.get("failed_pages"):
+        note += f"；第 {_page_list(job['failed_pages'], 8)} 页识别失败，可点「继续识别」重试"
+    if job.get("damaged_pages"):
+        note += f"；第 {_page_list(job['damaged_pages'], 8)} 页在 PDF 中已损坏，内容可能缺失"
+    return note
+
+
 def cancel_job(job_id: str) -> dict[str, Any]:
     """Safely request cancellation for either vision threads or local_gpu subprocesses."""
     job = get_job(job_id)
@@ -818,14 +832,22 @@ def _launch_job(
                     progress=on_prog,
                     cancel=lambda: _is_cancel_requested(job_id),
                 )
-                job.pop("failed_pages", None)
+                for key in ("failed_pages", "damaged_pages"):
+                    job.pop(key, None)
                 job.setdefault("stats", {})["vision"] = v_res
                 if v_res.get("failed_pages"):
                     pages = v_res["failed_pages"]
-                    shown = "、".join(str(p) for p in pages[:30]) + ("…" if len(pages) > 30 else "")
                     job.setdefault("logs", []).append(
-                        f"[警告] {len(pages)} 页识别失败已跳过（第 {shown} 页）；点「继续识别」只会重试这些页")
+                        f"[警告] {len(pages)} 页识别失败已跳过（第 {_page_list(pages)} 页）；点「继续识别」只会重试这些页")
                     job["failed_pages"] = pages
+                if v_res.get("damaged_pages"):
+                    pages = v_res["damaged_pages"]
+                    job.setdefault("logs", []).append(
+                        f"[警告] 第 {_page_list(pages)} 页在 PDF 文件里已损坏，内容可能缺失；请换一份完整的 PDF")
+                    job["damaged_pages"] = pages
+                if v_res.get("missed_figure_pages"):
+                    job.setdefault("logs", []).append(
+                        f"[提示] 第 {_page_list(v_res['missed_figure_pages'])} 页有插图没能保留，请对照原书")
                 job["stats"]["structure"] = {
                     "paragraphs": v_res.get("paragraphs", 0),
                     "notes": v_res.get("notes", 0),
@@ -913,7 +935,7 @@ def _launch_job(
             job["progress"] = 100
             job["elapsed_sec"] = round(time.monotonic() - t0, 1)
             job["finished_at"] = datetime.now().isoformat(timespec="seconds")
-            job["message"] = f"识别完成（耗时 {job['elapsed_sec']} 秒）"
+            job["message"] = f"识别完成（耗时 {job['elapsed_sec']} 秒）" + _missing_pages_note(job)
             _save_job(job)
         except Exception as exc:
             msg = str(exc)

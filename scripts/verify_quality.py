@@ -37,7 +37,7 @@ from scripts.make_sample_epub import build as build_epub  # noqa: E402
 
 FAILURES: list[str] = []
 TMP = Path(tempfile.mkdtemp(prefix="et-quality-files-"))
-client = TestClient(app)
+client = TestClient(app, base_url="http://127.0.0.1")
 
 
 def check(ok: bool, label: str) -> None:

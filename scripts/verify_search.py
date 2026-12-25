@@ -19,7 +19,7 @@ from app.main import app  # noqa: E402
 from scripts.make_sample_epub import build  # noqa: E402
 
 FAILURES: list[str] = []
-client = TestClient(app)
+client = TestClient(app, base_url="http://127.0.0.1")
 
 
 def check(ok: bool, label: str) -> None:

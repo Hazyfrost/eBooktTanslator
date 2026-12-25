@@ -20,7 +20,7 @@ from app.main import app  # noqa: E402
 from scripts.make_sample_epub import build  # noqa: E402
 
 FAILURES: list[str] = []
-client = TestClient(app)
+client = TestClient(app, base_url="http://127.0.0.1")
 ZH = ("第一章\n\n商品首先是一个外界的对象，一个靠自己的属性来满足人的某种需要的物。\n\n"
       "第二章\n\n交换价值首先表现为一种使用价值同另一种使用价值相交换的量的关系。").encode("utf-8")
 

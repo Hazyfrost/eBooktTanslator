@@ -58,7 +58,7 @@ def main() -> None:
         pdf_path = tmp_dir / "sample_scan.pdf"
         make_test_pdf(pdf_path)
 
-        client = TestClient(app)
+        client = TestClient(app, base_url="http://127.0.0.1")
 
         # 1. /api/pdf-ocr/status
         st = client.get("/api/pdf-ocr/status")

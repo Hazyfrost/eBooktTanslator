@@ -422,6 +422,10 @@ class Pipeline:
         self._light_model: str = ""
         self._tier_stats: dict[str, int] = {}
         self._tier_escalations: int = 0
+        # Paragraphs a batch returned in the source language: asked again once.
+        self._copy_retries: int = 0
+        self._copy_fixed: int = 0
+        self._copy_pending: set[str] = set()
         self._light_adapter: Any = None
 
     def _fallback_models(self) -> list[str]:
@@ -1147,6 +1151,16 @@ class Pipeline:
         """Append batch JSON protocol to the existing system prompt without overwriting it."""
         return self._system_text() + "\n\n" + batching.BATCH_SYSTEM_APPEND
 
+    def _is_untranslated(self, unit: Any, text: str) -> bool:
+        # The offline stub leaves the source in place on purpose.
+        if (self._script_convert_plan().active
+                or getattr(self.adapter, "name", "mock") == "mock"):
+            return False
+        return rules.is_untranslated_copy(
+            unit.source_plain(), PLACEHOLDER_RE.sub("", text or ""),
+            str(getattr(self.ms, "source_language", "") or "en"),
+            str(getattr(self.settings, "target_language", "zh-Hans") or "zh-Hans"))
+
     def _translate_batch(
         self,
         units: list[Any],
@@ -1204,9 +1218,26 @@ class Pipeline:
             finally:
                 self._route.adapter = prev
 
+        def redo_fn(unit: Any, text: str) -> bool:
+            if not self._is_untranslated(unit, text):
+                return False
+            with self._commit_lock:
+                # A book full of text that stays as it is (quotations, lists of
+                # names) must not pay twice for every paragraph.
+                if self._copy_retries >= 20 and self._copy_fixed < self._copy_retries * 0.2:
+                    return False
+                self._copy_retries += 1
+                self._copy_pending.add(str(unit.unit_id))
+            return True
+
         def on_commit_unit(unit: Any, raw_payload: dict[str, Any]) -> None:
             if "text" in raw_payload:
                 commit_payload = raw_payload
+                with self._commit_lock:
+                    if str(unit.unit_id) in self._copy_pending:
+                        self._copy_pending.discard(str(unit.unit_id))
+                        if not self._is_untranslated(unit, str(raw_payload["text"])):
+                            self._copy_fixed += 1
             else:
                 text = str(raw_payload.get("translation") or "")
                 if not rules.validate_markers(unit, text):
@@ -1259,6 +1290,7 @@ class Pipeline:
             outline_data=self._outline(),
             controller=controller,
             local_bisect=local_bisect,
+            redo_fn=redo_fn,
         )
         committed_ids = set(res.get("committed_ids") or ())
         requeued_ids = set(res.get("requeued_ids") or ())
@@ -2197,6 +2229,13 @@ class Pipeline:
         else:
             task["state"] = "done_with_errors" if task.get("failures") else "done"
             task["message"] = "整书翻译完成" if not task.get("failures") else "完成，但有部分单元失败（见报告）"
+            left = sum(1 for u in self.ms.all_units()
+                       if u.status == "translated" and u.translation
+                       and self._is_untranslated(u, u.translation))
+            task["untranslated_left"] = left
+            if left:
+                task["message"] += f"；{left} 段仍像是原文，请在质检报告里核对"
+        task["untranslated_retries"] = self._copy_retries
         task["finished_at"] = datetime.now().isoformat(timespec="seconds")
         task["usage"] = self._usage_stats(task, started, baseline)
         task["policy_blocked_count"] = len(self._policy_blocked)

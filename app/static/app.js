@@ -8645,10 +8645,17 @@ async function estimatePdfOcr() {
   }
 }
 
+// A finished job can still have pages worth another try.
+function ocrResumable(job) {
+  if (!job) return false;
+  return ["cancelled", "interrupted", "failed"].includes(job.state)
+    || (job.state === "done" && (job.failed_pages || []).length > 0);
+}
+
 function syncPdfOcrControls(job) {
   const state = job ? String(job.state || "") : "";
   const running = state === "running";
-  const resumable = ["cancelled", "interrupted", "failed"].includes(state);
+  const resumable = ocrResumable(job);
   const cancelling = Boolean(running && job && job.cancel_requested);
   const cancelBtn = $("btnOcrCancel");
   const resumeBtn = $("btnOcrResume");
@@ -8776,7 +8783,9 @@ async function pollPdfOcrJob() {
       stopPdfOcrPolling();
       loadPdfOcrJobs();
       if (job.state === "done") {
-        out("ocrOut", "<span class='ok'>识别完成！</span>"
+        const lost = (job.failed_pages || []).length || (job.damaged_pages || []).length;
+        out("ocrOut", (lost ? "<span class='warn'>" + esc(job.message) + "。</span>"
+                            : "<span class='ok'>识别完成！</span>")
           + (job.book_id ? " 已自动导入工作台。" : " 可在右侧列表导入工作台或下载 EPUB。"));
         if (job.book_id) await loadProjects();
       } else if (job.state === "cancelled" || job.state === "interrupted") {
@@ -8849,7 +8858,7 @@ function monitorPdfOcrJob(jobId) {
     out("ocrOut", "正在监控任务：《" + esc((j && j.title) || jobId) + "》");
   } else {
     stopPdfOcrPolling();
-    if (["cancelled", "interrupted", "failed"].includes(j.state)) {
+    if (ocrResumable(j)) {
       out("ocrOut", "<span class='warn'>" + esc(j.message || j.state) + "，可点击「继续识别」续跑。</span>");
     }
   }
@@ -8886,7 +8895,7 @@ function openPdfOcrJobModal(jobId) {
   const dlUrl = "/api/pdf-ocr/jobs/" + encodeURIComponent(jobId) + "/download";
   const done = j.state === "done";
   const running = j.state === "running";
-  const resumable = ["cancelled", "interrupted", "failed"].includes(j.state);
+  const resumable = ocrResumable(j);
   const badgeEl = $("ocrJobModalBadge");
   if (badgeEl) {
     badgeEl.textContent = done ? "EPUB" : running ? "运行中" : j.state === "cancelled" ? "已取消" : j.state === "interrupted" ? "已中断" : "失败";
@@ -9023,7 +9032,7 @@ async function loadPdfOcrJobs() {
     } else {
       stopPdfOcrPolling();
       const target = current || items[0];
-      if (target && ["cancelled", "interrupted", "failed"].includes(target.state)) {
+      if (target && ocrResumable(target)) {
         _ocrJobId = target.job_id;
         renderPdfOcrJob(target);
         syncPdfOcrControls(target);
@@ -9051,7 +9060,7 @@ async function loadPdfOcrJobs() {
     box.innerHTML = items.map((j) => {
       const done = j.state === "done";
       const running = j.state === "running";
-      const resumable = ["cancelled", "interrupted", "failed"].includes(j.state);
+      const resumable = ocrResumable(j);
       const st = stateLabel(j);
       const stats = (j.stats && j.stats.structure) || {};
       const meta = stats.paragraphs ? (" · " + stats.paragraphs + " 段 · " + (stats.notes || 0) + " 注释") : "";

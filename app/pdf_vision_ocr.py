@@ -39,11 +39,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable
 
-from . import connections, llm, store, usage as usage_mod, web_book
+from . import connections, llm, pdf_figures, store, usage as usage_mod, web_book
 
 SYSTEM_SINGLE = (
     "你是高精度图书OCR转录助手。只原样转录图片中的正文、标题与脚注，不要翻译、不要解释、不要总结。"
     "格式规则：主标题前加 `# `，小标题前加 `## `；脚注按 `[^编号] 内容` 放在页末；"
+    "遇到插图、照片或图表，在其位置单独一行写 `[[图]]`，不要描述；"
     "忽略页眉、页脚与孤立页码。只输出严格JSON：{\"p1\":\"转录文本\"}"
 )
 
@@ -51,6 +52,7 @@ SYSTEM_PAIR = (
     "你是高精度图书OCR转录助手。图片上下拼接了两页书页（上方为P1，下方为P2，中间有深色分隔线）。"
     "只原样转录两页中的正文、标题与脚注，不要翻译、不要解释、不要总结。"
     "格式规则：主标题前加 `# `，小标题前加 `## `；脚注按 `[^编号] 内容` 放在各自页末；"
+    "遇到插图、照片或图表，在其位置单独一行写 `[[图]]`，不要描述；"
     "忽略页眉、页脚与孤立页码。只输出严格JSON：{\"p1\":\"上方页文本\",\"p2\":\"下方页文本\"}"
 )
 
@@ -160,7 +162,7 @@ def pages_needing_ocr(pdf_path: Path, page_indices: list[int]) -> list[int]:
     """Cheap text-layer scan (no structuring): pages that would still need OCR.
 
     A page is fine without OCR when its text layer is clean, or when it is
-    genuinely blank (no text and no images). Everything else needs OCR.
+    blank once rendered. Everything else needs OCR.
     """
     import fitz
     need: list[int] = []
@@ -170,19 +172,42 @@ def pages_needing_ocr(pdf_path: Path, page_indices: list[int]) -> list[int]:
             text = page.get_text("text") or ""
             if _is_clean_text_layer(text):
                 continue
-            # Text drawn as vector outlines has no text layer and no images;
-            # only a page with (almost) no drawings is really blank.
-            if (not text.strip() and not page.get_images(full=False)
-                    and len(page.get_drawings()) <= 3):
+            # Judge by the pixels: a page of text drawn as outlines can be a
+            # single drawing with no text layer and no image.
+            if not text.strip() and _render_page(page) is None:
                 continue
             need.append(idx)
     return need
 
 
-def _desktop_extract_text(pdf_path: Path, page_indices: list[int]) -> dict[int, str]:
+def damaged_pages(pdf_path: Path, page_indices: list[int]) -> list[int]:
+    """Pages whose content cannot be read in full (truncated or broken file).
+
+    MuPDF renders these as blank or partial pages without raising, so they used
+    to pass for blank ones and their text was lost without a word.
+    """
+    import fitz
+    bad: list[int] = []
+    with fitz.open(str(pdf_path)) as doc:
+        for idx in page_indices:
+            try:
+                page = doc[idx]
+                ok = (doc.xref_get_key(page.xref, "Type")[1] == "/Page"
+                      and all(doc.xref_is_stream(x) for x in page.get_contents()))
+            except Exception:
+                ok = False
+            if not ok:
+                bad.append(idx)
+    return bad
+
+
+def _desktop_extract_text(pdf_path: Path, page_indices: list[int],
+                          figures_fn: Callable[[Any, int], list[tuple[Any, str]]] | None = None,
+                          ) -> dict[int, str]:
     """Delegate structured text-layer extraction to pdf_text_structure (lazy import)."""
     from . import pdf_text_structure
-    return pdf_text_structure.extract_structured_pages(pdf_path, page_indices, _is_clean_text_layer)
+    return pdf_text_structure.extract_structured_pages(
+        pdf_path, page_indices, _is_clean_text_layer, figures_fn)
 
 
 def _crop_and_compress_pixmap(pix: Any, max_side: int = 1280) -> bytes | None:
@@ -258,8 +283,12 @@ def _close_thread_docs() -> None:
 
 
 def _desktop_render_page(pdf_path: Path, page_idx: int, max_side: int = 1280) -> bytes | None:
+    return _render_page(_thread_doc(pdf_path)[page_idx], max_side)
+
+
+def _render_page(page: Any, max_side: int = 1280) -> bytes | None:
+    """JPEG of the page without its margins, or None when the page is blank."""
     import fitz
-    page = _thread_doc(pdf_path)[page_idx]
     rect = page.rect
     zoom = min(2.2, max(1.2, float(max_side) / max(1.0, rect.width, rect.height)))
     pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY, alpha=False)
@@ -395,18 +424,23 @@ def _merge_para_text(prev_txt: str, s: str) -> str:
     return prev_txt + s
 
 
-def _pages_to_epub(pages_text: list[tuple[int, str]], title: str, out_epub: Path) -> dict[str, Any]:
+def _pages_to_epub(pages_text: list[tuple[int, str]], title: str, out_epub: Path,
+                   figures_dir: Path | None = None) -> dict[str, Any]:
     """Merge cross-page paragraphs, split chapters, bind footnotes per chapter, build EPUB 3."""
     # ---- Pass 1: parse pages into a flat block stream with page provenance ----
     blocks: list[dict[str, Any]] = []
     cur_para: dict[str, Any] | None = None
     prev_page: int | None = None
+    images: dict[str, bytes] = {}
+    held: list[dict[str, Any]] = []  # figures met inside an unfinished paragraph
 
     def _flush_para() -> None:
         nonlocal cur_para
         if cur_para is not None and cur_para.get("text", "").strip():
             blocks.append(cur_para)
         cur_para = None
+        blocks.extend(held)
+        held.clear()
 
     for pg, raw in pages_text:
         page_break = prev_page is not None and pg != prev_page
@@ -416,8 +450,26 @@ def _pages_to_epub(pages_text: list[tuple[int, str]], title: str, out_epub: Path
         in_page_para_break = False
         fn_cont: dict[str, Any] | None = None
         first_body_line = True
+        after_figure = False
         for line in raw.splitlines():
             s = line.strip()
+            m_fig = pdf_figures.FIGURE_LINE_RE.match(s)
+            if m_fig:
+                src_img = (figures_dir / m_fig.group(1)) if figures_dir else None
+                if src_img is not None and src_img.is_file():
+                    fig = {"kind": "figure", "name": f"images/{src_img.name}", "text": "", "pg": pg}
+                    images[fig["name"]] = src_img.read_bytes()
+                    if cur_para is not None and not _ends_terminal(cur_para.get("text", "")):
+                        held.append(fig)
+                    else:
+                        _flush_para()
+                        blocks.append(fig)
+                fn_cont = None
+                after_figure = True
+                continue
+            if not s and after_figure:
+                continue  # the blank line belongs to the figure, not the paragraph
+            after_figure = False
             if not s:
                 # Blank line flushes the current prose paragraph / footnote continuation.
                 _flush_para()
@@ -491,7 +543,7 @@ def _pages_to_epub(pages_text: list[tuple[int, str]], title: str, out_epub: Path
     cur_ch: dict[str, Any] | None = None
 
     def _chapter_has_prose(ch: dict[str, Any]) -> bool:
-        return any(b["kind"] in ("para", "list") for b in ch["blocks"])
+        return any(b["kind"] in ("para", "list", "figure") for b in ch["blocks"])
 
     for b in blocks:
         if b["kind"] == "heading" and b.get("level") == 1:
@@ -615,6 +667,9 @@ def _pages_to_epub(pages_text: list[tuple[int, str]], title: str, out_epub: Path
         for b in ch["blocks"]:
             if b["kind"] == "footnote_def":
                 continue
+            if b["kind"] == "figure":
+                html_blocks.append(f'<figure><img src="{b["name"]}" alt="" style="max-width:100%"/></figure>')
+                continue
             if b["kind"] == "heading":
                 lvl = 1 if b.get("level", 1) == 1 else 2
                 txt = _render_text_with_refs(b["text"], b.get("pg", 0))
@@ -695,12 +750,14 @@ def _pages_to_epub(pages_text: list[tuple[int, str]], title: str, out_epub: Path
             last.blocks.extend(extra_blocks)
             last.blocks.append('</section>')
 
-    built = web_book.build_epub(web_pages, title=title or "OCR Book", out_path=out_epub)
+    built = web_book.build_epub(web_pages, title=title or "OCR Book", out_path=out_epub,
+                                local_images=images)
     return {
         "epub_path": str(built),
         "chapters": len(chapters),
         "paragraphs": total_paras,
         "notes": total_notes,
+        "figures": len(images),
     }
 
 
@@ -740,11 +797,31 @@ def run_vision_ocr(
         if cancel and cancel():
             raise RuntimeError("CANCELLED")
 
+    figures_dir = job_dir / "figures"
+    # Figures the model reported but nothing could be cut out for, by page.
+    missed_figures: dict[int, int] = {}
+    decoration: set[int] = set()
+    damaged: list[int] = []
+    if not is_mobile:
+        damaged = damaged_pages(src, indices)
+        try:
+            import fitz
+            with fitz.open(str(src)) as doc:
+                decoration = pdf_figures.repeated_xrefs(doc)
+        except Exception:
+            decoration = set()
+
     # 1. Text-layer bypass (0 token) on desktop
     _check_cancel()
     remaining = [i for i in indices if i not in results]
     if prefer_text_layer and not is_mobile and remaining:
-        extracted = _desktop_extract_text(src, remaining)
+        def _text_page_figures(page: Any, idx: int) -> list[tuple[Any, str]]:
+            _check_cancel()
+            return [(box, pdf_figures.figure_line(name)) for box, name in
+                    pdf_figures.save_figures(page, idx, figures_dir, decoration)]
+
+        extracted = _desktop_extract_text(src, remaining, _text_page_figures)
+        _check_cancel()
         for idx, txt in extracted.items():
             results[idx] = txt
             _append_checkpoint(wal_path, idx, txt)
@@ -819,6 +896,7 @@ def run_vision_ocr(
     tokens_in = 0
     tokens_out = 0
     failed: dict[int, str] = {}
+    requests_made = [0]
 
     def do_task(item: tuple[list[int]]) -> None:
         nonlocal done_pages
@@ -857,6 +935,7 @@ def run_vision_ocr(
         idxs, img_bytes, sys_p, user_p = item
         res = adapter.complete_vision(sys_p, user_p, img_bytes, "image/jpeg", "pdf_ocr")
         payload = res.payload if isinstance(res.payload, dict) else {}
+        requests_made[0] += 1
         if len(idxs) == 2:
             t1 = str(payload.get("p1") or payload.get("original_text") or "").strip()
             t2 = str(payload.get("p2") or "").strip()
@@ -864,20 +943,51 @@ def run_vision_ocr(
         else:
             t1 = str(payload.get("p1") or payload.get("original_text") or payload.get("translation") or "").strip()
             texts = [t1]
+        # Blank pages never get this far, so "no text" is a lost page unless the
+        # page is a picture. Ask once more for that page alone, then report it.
+        ready: list[tuple[int, str]] = []
+        empty: list[int] = []
+        for idx_p, txt_p in zip(idxs, texts):
+            txt_p = _with_figures(idx_p, txt_p)
+            if txt_p:
+                ready.append((idx_p, txt_p))
+            else:
+                empty.append(idx_p)
         with lock:
             tokens_in += int(getattr(res, "tokens_in", 0) or 0)
             tokens_out += int(getattr(res, "tokens_out", 0) or 0)
-            for idx_p, txt_p in zip(idxs, texts):
+            for idx_p, txt_p in ready:
                 results[idx_p] = txt_p
                 _append_checkpoint(wal_path, idx_p, txt_p)
-            done_pages += len(idxs)
+            done_pages += len(ready)
             usage_mod.record(int(getattr(res, "tokens_in", 0) or 0),
                              int(getattr(res, "tokens_out", 0) or 0),
                              model=str(getattr(res, "model", "") or ""),
                              purpose="pdf_ocr", book_id="")
-            if progress:
+            if progress and ready:
                 progress("视觉模型识图", min(done_pages, len(indices)), len(indices),
-                         f"完成第 {', '.join(str(x+1) for x in idxs)} 页")
+                         f"完成第 {', '.join(str(x+1) for x, _t in ready)} 页")
+        for idx_p in empty:
+            if len(idxs) == 1:
+                raise ValueError("模型没有返回这一页的文字")
+            do_task(([idx_p],))
+
+    def _with_figures(idx: int, txt: str) -> str:
+        """Cut the page's figures out and put them where they belong."""
+        figs: list[tuple[Any, str]] = []
+        height = 1.0
+        if not is_mobile:
+            try:
+                page = _thread_doc(src)[idx]
+                height = float(page.rect.height or 1.0)
+                figs = pdf_figures.save_figures(page, idx, figures_dir, decoration)
+            except Exception:
+                figs = []  # a figure problem must not cost the page its text
+        placed, missed = pdf_figures.place_in_text(txt, figs, height)
+        if missed:
+            with lock:
+                missed_figures[idx] = missed
+        return placed
 
     if tasks:
         workers = max(1, min(MAX_VISION_CONCURRENCY, int(concurrency or DEFAULT_VISION_CONCURRENCY)))
@@ -948,13 +1058,16 @@ def run_vision_ocr(
     if progress:
         progress("生成 EPUB 3", len(indices), len(indices), "正在合并跨页段落并构建 EPUB…")
     ordered = [(idx, results.get(idx, "")) for idx in indices]
-    epub_info = _pages_to_epub(ordered, title or src.stem, out_epub)
+    epub_info = _pages_to_epub(ordered, title or src.stem, out_epub, figures_dir)
     return {
         **epub_info,
         "pages_total": len(indices),
-        "vision_requests": len(tasks),
+        "vision_requests": requests_made[0],
         "failed_pages": sorted(i + 1 for i in failed),
         "failed_errors": {str(i + 1): e for i, e in sorted(failed.items())[:20]},
+        # Broken in the file itself: running the job again cannot help.
+        "damaged_pages": [i + 1 for i in damaged],
+        "missed_figure_pages": sorted(i + 1 for i in missed_figures),
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "cost_usd": round(llm.cost_of(tokens_in, tokens_out), 6),

@@ -1284,6 +1284,44 @@
             </div>
           </div>
         </div>
+        <div class="provider-hub" id="providerHub">
+          <div class="row wrap local-head">
+            <b>多供应商与常用模型</b>
+            <span class="cap">导入多个服务商的 API，拉取模型列表，把常用模型收藏起来，再从中指定高端 / 低端模型。</span>
+          </div>
+          <div id="phProviders" class="ph-providers"></div>
+          <details class="ph-add">
+            <summary>＋ 添加供应商</summary>
+            <div class="row2">
+              <div><label class="lbl">服务商</label><select id="phPreset"></select></div>
+              <div><label class="lbl">显示名称（可空）</label><input id="phLabel" type="text" placeholder="如 DeepSeek 便宜档"/></div>
+            </div>
+            <label class="lbl">API 地址（留空 = 服务商默认）</label>
+            <input id="phBaseUrl" type="text" placeholder="https://…/v1"/>
+            <label class="lbl">API key</label>
+            <input id="phKey" type="password" autocomplete="off" placeholder="只保存在本机"/>
+            <div class="row wrap"><button id="phAdd" class="btn primary">保存并拉取模型</button></div>
+          </details>
+          <div id="phBrowser" class="conn-models" hidden>
+            <div class="row wrap conn-model-head"><b id="phBrowserTitle"></b><span id="phBrowserMeta" class="muted"></span></div>
+            <div class="row wrap conn-model-tools">
+              <input id="phFilter" type="text" placeholder="筛选模型 ID / 名称" style="max-width:260px"/>
+              <button id="phRefresh" class="mini">在线重新拉取</button>
+              <button id="phClose" class="mini">收起</button>
+            </div>
+            <div id="phModelList" class="models conn-model-list"></div>
+          </div>
+          <label class="lbl">常用模型</label>
+          <div id="phFavs" class="ph-favs"></div>
+          <label class="check"><input id="connTiered" type="checkbox"/> 高低端模型分级协同翻译</label>
+          <div id="connTieredBox" hidden>
+            <div class="row2">
+              <div><label class="lbl">高端模型</label><select id="phStrong"></select></div>
+              <div><label class="lbl">低端（快速）模型</label><select id="phLight"></select></div>
+            </div>
+            <div class="cap">标题、大纲关键句、术语密集段和长难段用高端模型，其余正文用低端模型；低端模型批次失败的单元会自动升级给高端模型重译。高端模型同时用于大纲、术语等准备步骤。</div>
+          </div>
+        </div>
         <div class="local-model-block">
           <div class="row wrap local-head">
             <b>本地模型</b>

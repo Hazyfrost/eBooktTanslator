@@ -156,6 +156,29 @@ def _desktop_page_count(pdf_path: Path) -> int:
         return len(doc)
 
 
+def pages_needing_ocr(pdf_path: Path, page_indices: list[int]) -> list[int]:
+    """Cheap text-layer scan (no structuring): pages that would still need OCR.
+
+    A page is fine without OCR when its text layer is clean, or when it is
+    genuinely blank (no text and no images). Everything else needs OCR.
+    """
+    import fitz
+    need: list[int] = []
+    with fitz.open(str(pdf_path)) as doc:
+        for idx in page_indices:
+            page = doc[idx]
+            text = page.get_text("text") or ""
+            if _is_clean_text_layer(text):
+                continue
+            # Text drawn as vector outlines has no text layer and no images;
+            # only a page with (almost) no drawings is really blank.
+            if (not text.strip() and not page.get_images(full=False)
+                    and len(page.get_drawings()) <= 3):
+                continue
+            need.append(idx)
+    return need
+
+
 def _desktop_extract_text(pdf_path: Path, page_indices: list[int]) -> dict[int, str]:
     """Delegate structured text-layer extraction to pdf_text_structure (lazy import)."""
     from . import pdf_text_structure
@@ -208,13 +231,38 @@ def _crop_and_compress_pixmap(pix: Any, max_side: int = 1280) -> bytes | None:
     return cropped.tobytes("jpeg", jpg_quality=75)
 
 
+_RENDER_TLS = threading.local()
+
+
+def _thread_doc(pdf_path: Path) -> Any:
+    """One open document per worker thread: reopening the PDF for every page
+    re-parsed its xref each time, and MuPDF documents are not thread-safe."""
+    import fitz
+    key = str(pdf_path)
+    cache = getattr(_RENDER_TLS, "docs", None)
+    if cache is None:
+        cache = _RENDER_TLS.docs = {}
+    doc = cache.get(key)
+    if doc is None:
+        doc = cache[key] = fitz.open(key)
+    return doc
+
+
+def _close_thread_docs() -> None:
+    for doc in (getattr(_RENDER_TLS, "docs", None) or {}).values():
+        try:
+            doc.close()
+        except Exception:
+            pass
+    _RENDER_TLS.docs = {}
+
+
 def _desktop_render_page(pdf_path: Path, page_idx: int, max_side: int = 1280) -> bytes | None:
     import fitz
-    with fitz.open(str(pdf_path)) as doc:
-        page = doc[page_idx]
-        rect = page.rect
-        zoom = min(2.2, max(1.2, float(max_side) / max(1.0, rect.width, rect.height)))
-        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY, alpha=False)
+    page = _thread_doc(pdf_path)[page_idx]
+    rect = page.rect
+    zoom = min(2.2, max(1.2, float(max_side) / max(1.0, rect.width, rect.height)))
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY, alpha=False)
     return _crop_and_compress_pixmap(pix, max_side=max_side)
 
 
@@ -656,6 +704,12 @@ def _pages_to_epub(pages_text: list[tuple[int, str]], title: str, out_epub: Path
     }
 
 
+DEFAULT_VISION_CONCURRENCY = 6
+MAX_VISION_CONCURRENCY = 12
+VISION_PAGE_TIMEOUT = float(os.environ.get("ET_PDF_VISION_TIMEOUT", "90"))
+VISION_MAX_ATTEMPTS = int(os.environ.get("ET_PDF_VISION_ATTEMPTS", "2"))
+
+
 def run_vision_ocr(
     pdf_path: str | Path,
     job_dir: Path,
@@ -666,7 +720,8 @@ def run_vision_ocr(
     max_side: int = 1280,
     prefer_text_layer: bool = True,
     two_up: bool = True,
-    concurrency: int = 3,
+    concurrency: int = 0,
+    text_only: bool = False,
     progress: Callable[[str, int, int, str], None] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -700,49 +755,105 @@ def run_vision_ocr(
         progress("预处理与文字层分流", len(results), len(indices),
                  f"已跳过 {len(results)} 页（缓存/文字层），待识图 {len(remaining)} 页")
 
-    # 2. Render + crop + grayscale + compress remaining pages
-    rendered: list[tuple[int, bytes]] = []
-    for pos, idx in enumerate(remaining):
-        _check_cancel()
-        img = _android_render_page(src, idx, max_side) if is_mobile else _desktop_render_page(src, idx, max_side)
-        if not img:
+    if text_only:
+        # Born-digital book routed here from local OCR: pages without a clean
+        # text layer were verified blank, so no model call is needed.
+        for idx in remaining:
             results[idx] = ""
             _append_checkpoint(wal_path, idx, "")
-        else:
-            rendered.append((idx, img))
-        if progress and (pos % 4 == 0 or pos == len(remaining) - 1):
-            progress("裁剪与灰度压缩", len(results) + pos + 1, len(indices),
-                     f"已预处理第 {idx + 1} 页")
+        remaining = []
 
-    # 3. Group into 2-in-1 pairs or singles
-    tasks: list[tuple[list[int], bytes, str, str]] = []
+    # 2+3. Plan 2-in-1 pairs or singles. Rendering now happens lazily inside
+    # each worker, so the first requests go out immediately and rendering
+    # overlaps network time (it used to render every page before the first call).
+    tasks: list[tuple[list[int]]] = []
     i = 0
-    while i < len(rendered):
-        if two_up and i + 1 < len(rendered):
-            idx1, b1 = rendered[i]
-            idx2, b2 = rendered[i + 1]
-            stitched = _android_stitch_two(b1, b2) if is_mobile else _desktop_stitch_two(b1, b2)
-            tasks.append(([idx1, idx2], stitched, SYSTEM_PAIR,
-                          f"请转录上方 P1(第{idx1+1}页) 与下方 P2(第{idx2+1}页) 的全部文字。"))
+    while i < len(remaining):
+        if two_up and i + 1 < len(remaining):
+            tasks.append(([remaining[i], remaining[i + 1]],))
             i += 2
         else:
-            idx1, b1 = rendered[i]
-            tasks.append(([idx1], b1, SYSTEM_SINGLE,
-                          f"请转录第{idx1+1}页的全部文字。"))
+            tasks.append(([remaining[i]],))
             i += 1
 
+    def _render(idx: int) -> bytes | None:
+        return _android_render_page(src, idx, max_side) if is_mobile else _desktop_render_page(src, idx, max_side)
+
+    def _build_request(idxs: list[int]) -> tuple[list[int], bytes, str, str] | None:
+        imgs = []
+        for idx in idxs:
+            img = _render(idx)
+            if not img:
+                with lock:
+                    results[idx] = ""
+                    _append_checkpoint(wal_path, idx, "")
+            else:
+                imgs.append((idx, img))
+        if len(imgs) == 2:
+            (idx1, b1), (idx2, b2) = imgs
+            stitched = _android_stitch_two(b1, b2) if is_mobile else _desktop_stitch_two(b1, b2)
+            return ([idx1, idx2], stitched, SYSTEM_PAIR,
+                    f"请转录上方 P1(第{idx1+1}页) 与下方 P2(第{idx2+1}页) 的全部文字。")
+        if len(imgs) == 1:
+            idx1, b1 = imgs[0]
+            return ([idx1], b1, SYSTEM_SINGLE, f"请转录第{idx1+1}页的全部文字。")
+        return None
+
     # 4. Concurrent vision calls
-    adapter = llm.get_adapter()
-    if cancel:
-        adapter.cancel = cancel
+    # Bound the per-page wait: the translation defaults (120 s x many retries)
+    # let one bad page stall the run for many minutes.
+    adapter: Any = None
+    if tasks:
+        conn = connections.effective()
+        conn = {**conn, "timeout": min(float(conn.get("timeout") or 120), VISION_PAGE_TIMEOUT)}
+        try:
+            adapter = llm.get_adapter(conn=conn)
+        except TypeError:
+            adapter = llm.get_adapter()
+        if hasattr(adapter, "max_attempts"):
+            adapter.max_attempts = VISION_MAX_ATTEMPTS
+        if cancel:
+            adapter.cancel = cancel
     lock = threading.Lock()
     done_pages = len(results)
     tokens_in = 0
     tokens_out = 0
+    failed: dict[int, str] = {}
 
-    def do_task(item: tuple[list[int], bytes, str, str]) -> None:
-        nonlocal done_pages, tokens_in, tokens_out
+    def do_task(item: tuple[list[int]]) -> None:
+        nonlocal done_pages
         _check_cancel()
+        idxs = item[0]
+        try:
+            req = _build_request(idxs)
+            if req is None:
+                with lock:
+                    done_pages += len(idxs)
+                return
+            _do_task(req)
+        except llm.LLMCancelled:
+            raise
+        except RuntimeError as exc:
+            if str(exc) == "CANCELLED":
+                raise
+            _page_failed(idxs, exc)
+        except Exception as exc:
+            _page_failed(idxs, exc)
+
+    def _page_failed(idxs: list[int], exc: Exception) -> None:
+        # One bad page must not sink the whole book: record it, leave it out
+        # of the checkpoint (a re-run retries exactly these pages) and go on.
+        nonlocal done_pages
+        with lock:
+            for idx_p in idxs:
+                failed[idx_p] = str(exc)[:200]
+            done_pages += len(idxs)
+            if progress:
+                progress("视觉模型识图", min(done_pages, len(indices)), len(indices),
+                         f"第 {', '.join(str(x+1) for x in idxs)} 页识别失败，已跳过：{str(exc)[:80]}")
+
+    def _do_task(item: tuple[list[int], bytes, str, str]) -> None:
+        nonlocal done_pages, tokens_in, tokens_out
         idxs, img_bytes, sys_p, user_p = item
         res = adapter.complete_vision(sys_p, user_p, img_bytes, "image/jpeg", "pdf_ocr")
         payload = res.payload if isinstance(res.payload, dict) else {}
@@ -769,7 +880,7 @@ def run_vision_ocr(
                          f"完成第 {', '.join(str(x+1) for x in idxs)} 页")
 
     if tasks:
-        workers = max(1, min(6, int(concurrency or 3)))
+        workers = max(1, min(MAX_VISION_CONCURRENCY, int(concurrency or DEFAULT_VISION_CONCURRENCY)))
         pool = ThreadPoolExecutor(max_workers=workers)
         futs: list[Any] = []
         stop_event = threading.Event()
@@ -828,6 +939,10 @@ def run_vision_ocr(
             else:
                 pool.shutdown(wait=True)
 
+    if tasks and failed and len(failed) >= len(remaining):
+        sample = next(iter(failed.values()))
+        raise RuntimeError(f"所有待识别页面都失败了，请检查视觉模型配置：{sample}")
+
     # 5. Build EPUB 3 locally (0 token)
     _check_cancel()
     if progress:
@@ -838,6 +953,8 @@ def run_vision_ocr(
         **epub_info,
         "pages_total": len(indices),
         "vision_requests": len(tasks),
+        "failed_pages": sorted(i + 1 for i in failed),
+        "failed_errors": {str(i + 1): e for i, e in sorted(failed.items())[:20]},
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "cost_usd": round(llm.cost_of(tokens_in, tokens_out), 6),

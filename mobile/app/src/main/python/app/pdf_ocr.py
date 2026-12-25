@@ -31,6 +31,12 @@ _JOBS: dict[str, dict[str, Any]] = {}
 _PROCS: dict[str, subprocess.Popen[str]] = {}
 _ACTIVE_JOBS: set[str] = set()
 _DOCTOR_CACHE: dict[str, Any] = {}
+# Paddle import probes cost 5-30 s each (fresh interpreter + CUDA check); cache
+# per interpreter path. Cleared together with the doctor cache.
+_PROBE_CACHE: dict[str, dict[str, Any] | None] = {}
+# A pdf2epub step that prints nothing for this long is treated as stuck.
+STEP_IDLE_TIMEOUT = float(os.environ.get("ET_PDF_STEP_IDLE_TIMEOUT", "900"))
+STEP_TOTAL_TIMEOUT = float(os.environ.get("ET_PDF_STEP_TOTAL_TIMEOUT", str(6 * 3600)))
 
 
 def is_desktop_supported() -> bool:
@@ -45,6 +51,7 @@ def clear_doctor_cache() -> None:
     """
     with _LOCK:
         _DOCTOR_CACHE.clear()
+        _PROBE_CACHE.clear()
 
 
 def _runtime_config() -> dict[str, str]:
@@ -180,6 +187,21 @@ def _ocr_python(root: Path) -> Path | None:
 
 
 def _probe_paddle(py_exe: Path) -> dict[str, Any] | None:
+    """Cached ``_probe_paddle_uncached`` (one probe per interpreter path)."""
+    if py_exe is None:
+        return None
+    key = str(py_exe)
+    with _LOCK:
+        if key in _PROBE_CACHE:
+            hit = _PROBE_CACHE[key]
+            return dict(hit) if hit else None
+    result = _probe_paddle_uncached(py_exe)
+    with _LOCK:
+        _PROBE_CACHE[key] = dict(result) if result else None
+    return result
+
+
+def _probe_paddle_uncached(py_exe: Path) -> dict[str, Any] | None:
     """Return {"device": "gpu"|"cpu"} when ``paddle`` imports, else None."""
     if py_exe is None:
         return None
@@ -518,6 +540,32 @@ def list_jobs(limit: int = 20) -> list[dict[str, Any]]:
     return out
 
 
+def _popen_group_kwargs() -> dict[str, Any]:
+    """Start a step in its own process group so cancel can kill grandchildren
+    (e.g. MinerU workers) that would otherwise keep the stdout pipe open."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def cancel_job(job_id: str) -> dict[str, Any]:
     """Safely request cancellation for either vision threads or local_gpu subprocesses."""
     job = get_job(job_id)
@@ -530,10 +578,7 @@ def cancel_job(job_id: str) -> dict[str, Any]:
                 mem["cancel_requested"] = True
 
     if proc is not None and proc.poll() is None:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
+        _kill_tree(proc)
 
     if active:
         job["cancel_requested"] = True
@@ -579,14 +624,50 @@ def _run_step(job: dict[str, Any], root: Path, env: dict[str, str],
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        **_popen_group_kwargs(),
     )
     with _LOCK:
         _PROCS[job_id] = proc
 
+    # Read stdout on a helper thread: a blocking ``for line in stdout`` never
+    # returns while the child (or a grandchild holding the pipe) is silent, so
+    # cancel and timeouts were never checked and the job froze forever.
+    import queue as _queue
+    q: _queue.Queue[str | None] = _queue.Queue()
+
+    def _reader() -> None:
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                q.put(raw_line)
+        except Exception:
+            pass
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_reader, name=f"pdf-step-{job_id}", daemon=True).start()
     lines: list[str] = []
+    started = time.monotonic()
+    last_output = started
+    stuck = ""
     try:
-        assert proc.stdout is not None
-        for raw in proc.stdout:
+        while True:
+            try:
+                raw = q.get(timeout=0.5)
+            except _queue.Empty:
+                now = time.monotonic()
+                if _is_cancel_requested(job_id):
+                    break
+                if now - last_output > STEP_IDLE_TIMEOUT:
+                    stuck = f"{int(STEP_IDLE_TIMEOUT)} 秒没有任何输出，判定卡住"
+                    break
+                if now - started > STEP_TOTAL_TIMEOUT:
+                    stuck = f"超过 {int(STEP_TOTAL_TIMEOUT)} 秒仍未完成"
+                    break
+                continue
+            if raw is None:
+                break
+            last_output = time.monotonic()
             line = raw.rstrip("\r\n")
             if not line:
                 continue
@@ -602,28 +683,31 @@ def _run_step(job: dict[str, Any], root: Path, env: dict[str, str],
             job["logs"] = logs[-60:]
             _save_job(job)
             if _is_cancel_requested(job_id):
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
                 break
-        if _is_cancel_requested(job_id):
+        if _is_cancel_requested(job_id) or stuck:
+            _kill_tree(proc)
             try:
-                rc = proc.wait(timeout=5)
+                rc = proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-                rc = proc.wait()
+                rc = -9
         else:
-            rc = proc.wait()
+            try:
+                # stdout is closed; the process should exit promptly.
+                rc = proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                _kill_tree(proc)
+                rc = -9
     finally:
         with _LOCK:
             _PROCS.pop(job_id, None)
+        if proc.poll() is None:
+            _kill_tree(proc)
 
     if _is_cancel_requested(job_id):
         raise RuntimeError("CANCELLED")
+    if stuck:
+        tail = "\n".join(lines[-6:])
+        raise RuntimeError(f"{stage} {stuck}，已终止：{tail[:400]}")
     if rc != 0:
         tail = "\n".join(lines[-6:])
         raise RuntimeError(f"{stage} 失败（退出码 {rc}）：{tail[:400]}")
@@ -651,7 +735,7 @@ def _launch_job(
     max_side = int(opts.get("max_side") or 1280)
     prefer_text_layer = bool(opts.get("prefer_text_layer", True))
     two_up = bool(opts.get("two_up", True))
-    concurrency = int(opts.get("concurrency") or 3)
+    concurrency = int(opts.get("concurrency") or 6)
     detect_spread = bool(opts.get("detect_spread", True))
     use_mineru = bool(opts.get("use_mineru", False))
     preserve_pdf_layout = bool(opts.get("preserve_pdf_layout", False))
@@ -692,7 +776,25 @@ def _launch_job(
     def worker() -> None:
         t0 = time.monotonic()
         try:
-            if resolved_mode == "vision":
+            text_only = False
+            if resolved_mode == "local_gpu" and prefer_text_layer:
+                # Born-digital PDFs already carry their text: OCRing every
+                # page took minutes for what a text-layer read does in seconds.
+                job.update({"stage": "检查文字层", "progress": 2,
+                            "message": "正在检查 PDF 是否自带文字层…"})
+                _save_job(job)
+                try:
+                    sel = pdf_vision_ocr.parse_page_range(
+                        page_range, pdf_vision_ocr.page_count(src))
+                    need = pdf_vision_ocr.pages_needing_ocr(src, sel)
+                    text_only = bool(sel) and not need
+                    job.setdefault("logs", []).append(
+                        "[文字层] 全部页面自带可用文字层，跳过 OCR，直接提取" if text_only
+                        else f"[文字层] {len(need)}/{len(sel)} 页需要 OCR，走本地 OCR 流程")
+                except Exception as exc:
+                    job.setdefault("logs", []).append(f"[文字层] 检查失败，继续本地 OCR：{exc}")
+                _save_job(job)
+            if resolved_mode == "vision" or text_only:
                 def on_prog(stage: str, done: int, total: int, msg: str) -> None:
                     pct = 5 + int(90 * min(1.0, done / max(1, total)))
                     job["stage"] = stage
@@ -711,11 +813,19 @@ def _launch_job(
                     max_side=max(800, min(1920, max_side)),
                     prefer_text_layer=prefer_text_layer,
                     two_up=two_up,
-                    concurrency=max(1, min(6, concurrency)),
+                    concurrency=max(1, min(12, concurrency)),
+                    text_only=text_only,
                     progress=on_prog,
                     cancel=lambda: _is_cancel_requested(job_id),
                 )
+                job.pop("failed_pages", None)
                 job.setdefault("stats", {})["vision"] = v_res
+                if v_res.get("failed_pages"):
+                    pages = v_res["failed_pages"]
+                    shown = "、".join(str(p) for p in pages[:30]) + ("…" if len(pages) > 30 else "")
+                    job.setdefault("logs", []).append(
+                        f"[警告] {len(pages)} 页识别失败已跳过（第 {shown} 页）；点「继续识别」只会重试这些页")
+                    job["failed_pages"] = pages
                 job["stats"]["structure"] = {
                     "paragraphs": v_res.get("paragraphs", 0),
                     "notes": v_res.get("notes", 0),
@@ -844,7 +954,7 @@ def start_job(
     max_side: int = 1280,
     prefer_text_layer: bool = True,
     two_up: bool = True,
-    concurrency: int = 3,
+    concurrency: int = 6,
     import_fn: Callable[[Path], tuple[Any, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     root = pdf2epub_root() if is_desktop_supported() else None
@@ -897,7 +1007,7 @@ def start_job(
             "max_side": int(max_side or 1280),
             "prefer_text_layer": bool(prefer_text_layer),
             "two_up": bool(two_up),
-            "concurrency": max(1, min(6, int(concurrency or 3))),
+            "concurrency": max(1, min(12, int(concurrency or 6))),
         },
     }
     with _LOCK:
@@ -916,7 +1026,7 @@ def resume_job(
     with _LOCK:
         if job_id in _ACTIVE_JOBS:
             return dict(_JOBS.get(job_id, job))
-    if job.get("state") == "done":
+    if job.get("state") == "done" and not job.get("failed_pages"):
         raise ValueError("该识别任务已完成，无需继续")
 
     src = Path(str(job.get("pdf_path") or "")).expanduser()

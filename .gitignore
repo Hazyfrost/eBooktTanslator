@@ -56,17 +56,11 @@ mobile/app/pip-target-*/
 *.bak
 *.tmp
 app/static/_runtime_probe.html
-data/ui-runtime-*/
-data/connections.json
-data/pdf_ocr/
-data/template_sessions/
-data/usage_events.jsonl
-data/usage_seeded.json
-data/translation_memory.json
+# Local runtime data: API keys (connection.json), book projects, caches.
+data/
 
 docs/
 native_window/
-data/pdf2epub_runtime/
 engines/pdf2epub/projects/
 engines/pdf2epub/logs/
 engines/pdf2epub/output/

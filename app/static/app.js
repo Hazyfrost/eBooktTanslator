@@ -613,7 +613,7 @@ function showView(name) {
   $("navWeb").classList.toggle("active", name === "web");
   if ($("navPdfOcr")) $("navPdfOcr").classList.toggle("active", name === "pdfocr");
   $("navConnect").classList.toggle("active", name === "connect");
-  if (name === "connect") { setReportPolling(false); loadConnection(); loadStatus(); loadUsage(true); if (!S.models.length) loadModels(false); }
+  if (name === "connect") { setReportPolling(false); loadConnection(); loadProviderHub(); loadStatus(); loadUsage(true); if (!S.models.length) loadModels(false); }
   if (name === "templates") { setReportPolling(false); loadStudio(); }
   if (name === "web") { setReportPolling(false); loadWebBooks(); }
   if (name === "pdfocr") { setReportPolling(false); loadPdfOcrStatus(false); loadPdfOcrJobs(); }
@@ -629,6 +629,7 @@ async function loadConnection() {
     const c = r.config || {}, st = r.status || {};
     S.conn = c;
     S.presets = st.presets || [];
+    if (PH.hub) renderProviderHub();
     const grouped = {};
     S.presets.forEach((p) => {
       const group = p.group || "其他";
@@ -933,6 +934,147 @@ function fillModelDatalists() {
     usable.filter((m) => visionOnly ? m.vision : true)
       .map((m) => "<option value='" + esc(m.id) + "'>" + esc(m.id) + (m.vision ? "（可识图）" : "") + "</option>").join("");
   $("connVisionSelect").innerHTML = opts(true);
+}
+
+/* ---------------- multi-provider hub ---------------- */
+
+const PH = { hub: null, browsing: "", models: [] };
+const refKey = (r) => (r.provider_id || "main") + "\u0001" + (r.model || "");
+function phProviderLabel(pid) {
+  const p = ((PH.hub || {}).providers || []).find((x) => x.id === pid);
+  return p ? p.label : pid;
+}
+
+async function loadProviderHub(data) {
+  try {
+    PH.hub = data || await api("/api/providers");
+    renderProviderHub();
+  } catch (e) { connMsg("<span class='warn'>" + esc(e.message) + "</span>"); }
+}
+
+function renderProviderHub() {
+  const h = PH.hub || { providers: [], favorites: [], tiered: {} };
+  $("phPreset").innerHTML = (S.presets || []).filter((p) => !p.hidden).map((p) =>
+    "<option value='" + esc(p.id) + "'>" + esc(p.label) + "</option>").join("");
+  $("phProviders").innerHTML = h.providers.map((p) =>
+    "<div class='ph-row'><div><b>" + esc(p.label) + "</b><span class='muted'> " + esc(p.base_url) +
+    " · " + (p.has_key ? "密钥 " + esc(p.masked_key) : "无密钥") + "</span></div><div>" +
+    "<button class='mini' data-ph-browse='" + esc(p.id) + "'>拉取模型</button>" +
+    (p.main ? "" : " <button class='mini' data-ph-del='" + esc(p.id) + "'>删除</button>") +
+    "</div></div>").join("");
+  const favs = h.favorites || [];
+  $("phFavs").innerHTML = favs.length ? favs.map((f, i) =>
+    "<span class='ph-fav'>" + esc(phProviderLabel(f.provider_id)) + " · <b>" + esc(f.model) + "</b>" +
+    (f.price_in == null ? "" : " <span class='muted'>$" + f.price_in + "/1K</span>") +
+    " <button class='mini' data-ph-unfav='" + i + "' title='移出常用'>×</button></span>").join("")
+    : "<span class='muted'>还没有常用模型：点供应商的「拉取模型」，再点模型旁的 ☆ 收藏。</span>";
+  const t = h.tiered || {};
+  $("connTiered").checked = !!t.enabled;
+  $("connTieredBox").hidden = !t.enabled;
+  const opt = (r, label) => "<option value='" + esc(refKey(r)) + "'>" + esc(label) + "</option>";
+  const favOpts = favs.map((f) => opt(f, phProviderLabel(f.provider_id) + " · " + f.model)).join("");
+  const keep = (r, list) => (r && r.model && !list.some((f) => refKey(f) === refKey(r)))
+    ? opt(r, phProviderLabel(r.provider_id) + " · " + r.model + "（不在常用列表）") : "";
+  $("phStrong").innerHTML = opt({ provider_id: "main", model: "" }, "主连接的主模型（默认）") +
+    keep(t.strong, favs) + favOpts;
+  $("phLight").innerHTML = opt({ provider_id: "main", model: "" }, "请选择…") + keep(t.light, favs) + favOpts;
+  $("phStrong").value = refKey(t.strong || {});
+  $("phLight").value = refKey(t.light || {});
+}
+
+function renderProviderModels() {
+  const q = ($("phFilter").value || "").trim().toLowerCase();
+  const favs = new Set(((PH.hub || {}).favorites || []).map(refKey));
+  const rows = PH.models.filter((m) => !m.batch_only &&
+    (!q || m.id.toLowerCase().includes(q) || (m.name || "").toLowerCase().includes(q))).slice(0, 400);
+  $("phModelList").innerHTML = rows.length ? rows.map((m) => {
+    const on = favs.has(refKey({ provider_id: PH.browsing, model: m.id }));
+    return "<div class='modelrow'><div><span class='mid'>" + esc(m.id) + "</span><span class='mname'>" +
+      esc(m.name || "") + "</span></div><div>" +
+      (m.price_in == null ? "" : "<span class='mprice'>$" + m.price_in + "/1K in</span> ") +
+      "<button class='mini' data-ph-fav='" + esc(m.id) + "'" + (on ? " disabled" : "") + ">" +
+      (on ? "★ 已收藏" : "☆ 加入常用") + "</button></div></div>";
+  }).join("") : "<div class='card'>没有匹配的模型。</div>";
+}
+
+async function browseProvider(pid, refresh) {
+  PH.browsing = pid;
+  $("phBrowser").hidden = false;
+  $("phBrowserTitle").textContent = phProviderLabel(pid) + " 的模型";
+  $("phBrowserMeta").textContent = "拉取中…";
+  try {
+    const r = await api("/api/providers/" + encodeURIComponent(pid) + "/models?refresh=" + (refresh ? "1" : "0"));
+    if (PH.browsing !== pid) return;
+    PH.models = r.models || [];
+    $("phBrowserMeta").textContent = "共 " + PH.models.length + " 个" + (r.error ? " · " + r.error : "");
+    renderProviderModels();
+  } catch (e) { $("phBrowserMeta").textContent = "拉取失败：" + e.message; }
+}
+
+async function saveFavorites(list) {
+  await loadProviderHub(await post("/api/favorites", { favorites: list }));
+}
+
+async function saveTiered(patch) {
+  try {
+    await loadProviderHub(await post("/api/tiered", patch));
+    connMsg("<span class='ok'>分级模型设置已保存。</span>");
+  } catch (e) { connMsg("<span class='warn'>" + esc(e.message) + "</span>"); }
+}
+
+function parseRef(v) {
+  const [provider_id, model] = String(v || "").split("\u0001");
+  return { provider_id: provider_id || "main", model: model || "" };
+}
+
+function setupProviderHub() {
+  $("phProviders").addEventListener("click", async (ev) => {
+    const b = ev.target.closest("button");
+    if (!b) return;
+    if (b.dataset.phBrowse) browseProvider(b.dataset.phBrowse, false);
+    if (b.dataset.phDel) {
+      if (!confirm("删除供应商「" + phProviderLabel(b.dataset.phDel) + "」及其常用模型？")) return;
+      try {
+        await loadProviderHub(await api("/api/providers/" + encodeURIComponent(b.dataset.phDel), { method: "DELETE" }));
+        if (PH.browsing === b.dataset.phDel) $("phBrowser").hidden = true;
+      } catch (e) { connMsg("<span class='warn'>" + esc(e.message) + "</span>"); }
+    }
+  });
+  $("phAdd").onclick = async () => {
+    try {
+      const r = await post("/api/providers", {
+        provider: $("phPreset").value, label: $("phLabel").value.trim(),
+        base_url: $("phBaseUrl").value.trim(), api_key: $("phKey").value.trim(),
+      });
+      $("phLabel").value = $("phBaseUrl").value = $("phKey").value = "";
+      await loadProviderHub(r);
+      browseProvider(r.id, true);
+    } catch (e) { connMsg("<span class='warn'>" + esc(e.message) + "</span>"); }
+  };
+  $("phModelList").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-ph-fav]");
+    if (!b) return;
+    const m = PH.models.find((x) => x.id === b.dataset.phFav) || {};
+    const row = { provider_id: PH.browsing, model: b.dataset.phFav };
+    if (m.price_in != null) row.price_in = m.price_in;
+    if (m.price_out != null) row.price_out = m.price_out;
+    saveFavorites([...((PH.hub || {}).favorites || []), row]).then(renderProviderModels);
+  });
+  $("phFavs").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-ph-unfav]");
+    if (!b) return;
+    const list = ((PH.hub || {}).favorites || []).filter((_f, i) => String(i) !== b.dataset.phUnfav);
+    saveFavorites(list).then(() => { if (!$("phBrowser").hidden) renderProviderModels(); });
+  });
+  $("phFilter").addEventListener("input", renderProviderModels);
+  $("phRefresh").onclick = () => PH.browsing && browseProvider(PH.browsing, true);
+  $("phClose").onclick = () => { $("phBrowser").hidden = true; };
+  $("connTiered").addEventListener("change", () => {
+    $("connTieredBox").hidden = !$("connTiered").checked;
+    saveTiered({ enabled: $("connTiered").checked });
+  });
+  $("phStrong").addEventListener("change", () => saveTiered({ strong: parseRef($("phStrong").value) }));
+  $("phLight").addEventListener("change", () => saveTiered({ light: parseRef($("phLight").value) }));
 }
 
 /* ---------------- projects ---------------- */
@@ -6063,6 +6205,7 @@ function restoreLocal() {
 function setupAutoSave() {
   document.querySelectorAll("#viewConnect input, #viewConnect select, #viewConnect textarea").forEach((el) => {
     if (el.type === "file") return;
+    if (el.closest("#providerHub")) return;  /* has its own endpoints */
     if (el.id === "connKey") { el.addEventListener("change", () => saveConnection(true, true)); return; }
     if (el.id === "modelFilter" || el.id === "visionOnly") {
       el.addEventListener(el.type === "checkbox" ? "change" : "input", () =>
@@ -6356,6 +6499,7 @@ function bind() {
   $("connVisionSelect").onchange = (e) => {
     if (e.target.value) { $("connVisionModel").value = e.target.value; saveConnection(false, true); }
   };
+  setupProviderHub();
 
   $("btnImportPath").onclick = () => doImport($("importPath").value.trim());
   $("btnUpload").onclick = async () => {

@@ -395,6 +395,173 @@ def _clean_models(value: Any) -> list[str]:
     return out
 
 
+def _ref(value: Any) -> dict[str, str]:
+    """Normalise a ``{provider_id, model}`` model reference."""
+    if not isinstance(value, dict):
+        return {"provider_id": MAIN_PROVIDER_ID, "model": ""}
+    return {"provider_id": str(value.get("provider_id") or MAIN_PROVIDER_ID).strip(),
+            "model": str(value.get("model") or "").strip()}
+
+
+def tiered(saved: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Strong/light routing switch and the two model references.
+
+    ``strong`` with an empty model means "the main connection's main model".
+    Legacy configs only had ``light_model`` on the main connection.
+    """
+    data = saved if isinstance(saved, dict) else _saved()
+    light = _ref(data.get("light_ref"))
+    if not light["model"] and data.get("light_model"):
+        light = {"provider_id": MAIN_PROVIDER_ID,
+                 "model": str(data.get("light_model") or "").strip()}
+    return {"enabled": bool(data.get("tiered_enabled", False)),
+            "strong": _ref(data.get("strong_ref")),
+            "light": light,
+            # kept for older callers
+            "light_model": light["model"]}
+
+
+def save_tiered(payload: dict[str, Any]) -> dict[str, Any]:
+    data = _saved()
+    if "enabled" in payload:
+        data["tiered_enabled"] = bool(payload.get("enabled"))
+    for key in ("strong", "light"):
+        if key in payload:
+            ref = _ref(payload.get(key))
+            if ref["provider_id"] != MAIN_PROVIDER_ID and not _profile_row(data, ref["provider_id"]):
+                raise FileNotFoundError("供应商不存在：" + ref["provider_id"])
+            data[f"{key}_ref"] = ref
+    data.pop("light_model", None)
+    _write_json(p_connection(), data)
+    return tiered(data)
+
+
+# ---------- extra provider profiles + favourite models ----------
+
+MAIN_PROVIDER_ID = "main"
+
+
+def _profile_rows(saved: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = saved.get("providers")
+    return [r for r in rows if isinstance(r, dict) and r.get("id")] if isinstance(rows, list) else []
+
+
+def _profile_row(saved: dict[str, Any], pid: str) -> dict[str, Any] | None:
+    return next((r for r in _profile_rows(saved) if r["id"] == pid), None)
+
+
+def profiles_public(saved: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Every provider the user can pick models from; keys are masked."""
+    data = saved if isinstance(saved, dict) else _saved()
+    e = effective()
+    out = [{"id": MAIN_PROVIDER_ID, "label": "主连接 · " + e["label"],
+            "provider": e["provider"], "base_url": e["base_url"],
+            "masked_key": mask_key(e["api_key"]), "has_key": bool(e["api_key"]),
+            "main": True}]
+    for r in _profile_rows(data):
+        out.append({"id": r["id"], "label": r.get("label") or r["id"],
+                    "provider": r.get("provider") or "custom",
+                    "base_url": r.get("base_url") or "",
+                    "masked_key": mask_key(r.get("api_key") or ""),
+                    "has_key": bool(r.get("api_key")), "proxy": r.get("proxy") or "",
+                    "main": False})
+    return out
+
+
+def save_profile(payload: dict[str, Any]) -> dict[str, Any]:
+    """Add or update one extra provider. Blank api_key keeps the saved key."""
+    data = _saved()
+    rows = _profile_rows(data)
+    provider = str(payload.get("provider") or "custom")
+    if provider not in PROVIDERS:
+        provider = "custom"
+    pid = str(payload.get("id") or "").strip()
+    if pid == MAIN_PROVIDER_ID:
+        raise ValueError("主连接请在上方「连接」区修改")
+    row = next((r for r in rows if r["id"] == pid), None) if pid else None
+    if row is None:
+        row = {"id": "p-" + hashlib.sha1(f"{time.time()}|{provider}".encode()).hexdigest()[:8]}
+        rows.append(row)
+    base = str(payload.get("base_url") or "").strip() or PROVIDERS[provider]["base_url"]
+    if not base:
+        raise ValueError("自定义端点必须填写 base_url")
+    row.update({
+        "label": str(payload.get("label") or "").strip() or PROVIDERS[provider]["label"],
+        "provider": provider,
+        "base_url": normalize_base_url(base),
+        "proxy": str(payload.get("proxy") or row.get("proxy") or "").strip(),
+    })
+    key = str(payload.get("api_key") or "").strip()
+    if key:
+        row["api_key"] = key
+    row.setdefault("api_key", "")
+    data["providers"] = rows
+    _write_json(p_connection(), data)
+    return row
+
+
+def delete_profile(pid: str) -> None:
+    data = _saved()
+    rows = _profile_rows(data)
+    if not any(r["id"] == pid for r in rows):
+        raise FileNotFoundError("供应商不存在")
+    data["providers"] = [r for r in rows if r["id"] != pid]
+    data["favorites"] = [f for f in favorites(data) if f["provider_id"] != pid]
+    for key in ("strong_ref", "light_ref"):
+        if _ref(data.get(key))["provider_id"] == pid:
+            data.pop(key, None)
+    _write_json(p_connection(), data)
+
+
+def profile_effective(pid: str) -> dict[str, Any]:
+    """An ``effective()``-shaped connection dict for any provider id."""
+    e = effective()
+    if not pid or pid == MAIN_PROVIDER_ID:
+        return e
+    row = _profile_row(_saved(), pid)
+    if row is None:
+        raise FileNotFoundError("供应商不存在：" + pid)
+    provider = row.get("provider") if row.get("provider") in PROVIDERS else "custom"
+    preset = PROVIDERS[provider]
+    return {**e, "provider": provider, "label": row.get("label") or preset["label"],
+            "base_url": normalize_base_url(row.get("base_url") or preset["base_url"]),
+            "api_key": row.get("api_key") or "",
+            "key_source": "已保存在本机" if row.get("api_key") else "无",
+            "model": preset["models"][0] if preset["models"] else "",
+            "vision_model": "", "fallback_models": [],
+            "proxy": row.get("proxy") or e["proxy"],
+            "site_url": "", "site_title": "", "note": preset["note"]}
+
+
+def favorites(saved: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    data = saved if isinstance(saved, dict) else _saved()
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for f in data.get("favorites") or []:
+        if not isinstance(f, dict):
+            continue
+        ref = _ref(f)
+        k = (ref["provider_id"], ref["model"])
+        if not ref["model"] or k in seen:
+            continue
+        seen.add(k)
+        row: dict[str, Any] = dict(ref)
+        for extra in ("price_in", "price_out"):
+            if isinstance(f.get(extra), (int, float)):
+                row[extra] = f[extra]
+        out.append(row)
+    return out
+
+
+def save_favorites(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    data = _saved()
+    known = {p["id"] for p in profiles_public(data)}
+    data["favorites"] = [f for f in favorites({"favorites": items})
+                         if f["provider_id"] in known]
+    _write_json(p_connection(), data)
+    return data["favorites"]
+
+
 def fallback_models(saved: dict[str, Any] | None = None) -> list[str]:
     """Saved fallback model chain; legacy configs without the field resolve to []."""
     data = saved if isinstance(saved, dict) else _saved()
@@ -467,6 +634,10 @@ def save(payload: dict[str, Any]) -> dict[str, Any]:
         "fallback_models": _clean_models(
             payload["fallback_models"] if "fallback_models" in payload
             else cur.get("fallback_models")),
+        "tiered_enabled": bool(payload.get("tiered_enabled",
+                                           cur.get("tiered_enabled", False))),
+        "light_model": str(payload["light_model"] if "light_model" in payload
+                           else cur.get("light_model", "") or "").strip(),
         "timeout": float(payload.get("timeout") or 120),
         "mock": bool(payload.get("mock", False)),
         "proxy": str(payload.get("proxy") or "").strip(),
@@ -483,7 +654,13 @@ def save(payload: dict[str, Any]) -> dict[str, Any]:
         "price_in": payload.get("price_in", None),
         "price_out": payload.get("price_out", None),
         "api_key": cur.get("api_key", ""),
+        # Managed by their own endpoints; a connection save must keep them.
+        "providers": cur.get("providers", []),
+        "favorites": cur.get("favorites", []),
+        "strong_ref": cur.get("strong_ref"),
+        "light_ref": cur.get("light_ref"),
     }
+    data = {k: v for k, v in data.items() if v is not None}
     rows = _key_rows(cur)
     active_id = str(cur.get("active_key_id") or "")
     current_key = str(cur.get("api_key") or "").strip()
@@ -546,6 +723,8 @@ def effective() -> dict[str, Any]:
         "model": model,
         "vision_model": s.get("vision_model", "") or model,
         "fallback_models": _clean_models(s.get("fallback_models")),
+        "tiered_enabled": bool(s.get("tiered_enabled", False)),
+        "light_model": str(s.get("light_model") or "").strip(),
         "timeout": float(s.get("timeout") or os.getenv("OPENAI_TIMEOUT", config.OPENAI_TIMEOUT)),
         "mock": bool(s.get("mock", False)),
         "proxy": s.get("proxy") or os.getenv("ET_HTTP_PROXY", ""),
@@ -685,6 +864,8 @@ def public_config() -> dict[str, Any]:
         "key_optional": keyless_local(e["provider"], e["base_url"]),
         "model": e["model"], "vision_model": s.get("vision_model", ""),
         "fallback_models": _clean_models(s.get("fallback_models")),
+        "tiered_enabled": bool(s.get("tiered_enabled", False)),
+        "light_model": str(s.get("light_model") or ""),
         "timeout": e["timeout"], "mock": bool(s.get("mock", False)),
         "proxy": e["proxy"], "site_url": e["site_url"], "site_title": e["site_title"],
         "price_in": e["price_in"], "price_out": e["price_out"],
@@ -773,8 +954,8 @@ def guess_vision(model_id: str) -> bool:
     return False
 
 
-def fetch_models(force: bool = False) -> dict[str, Any]:
-    e = effective()
+def fetch_models(force: bool = False, provider_id: str = MAIN_PROVIDER_ID) -> dict[str, Any]:
+    e = profile_effective(provider_id)
     provider = e["provider"]
     base = normalize_base_url(e["base_url"])
     preset = PROVIDERS[provider]["models"]

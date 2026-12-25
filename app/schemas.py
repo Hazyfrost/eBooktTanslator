@@ -395,6 +395,9 @@ class ConnectionPayload(BaseModel):
     model: str = ""
     vision_model: str = ""
     fallback_models: list[str] = Field(default_factory=list)
+    # Strong/light routing: strong = ``model``, light = ``light_model``.
+    tiered_enabled: bool = False
+    light_model: str = ""
     timeout: float = 120
     mock: bool = False
     proxy: str = ""
@@ -684,7 +687,7 @@ class PdfOcrStartRequest(BaseModel):
     max_side: int = 1280
     prefer_text_layer: bool = True
     two_up: bool = True
-    concurrency: int = 3
+    concurrency: int = 6
 
 
 class PdfOcrEstimateRequest(BaseModel):

@@ -13,8 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Form, HTTPException, UploadFile, File
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile, File
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import (chinese, ai_review, calibre, config, connections, dictionary as dictionary_mod,
@@ -45,6 +45,39 @@ from .schemas import (DEFAULT_CONCURRENCY, ApplyRevisionRequest, CalibreConfigRe
                       TranslationSettings, TranslateRequest, TrialRequest)
 
 app = FastAPI(title="电子书翻译工作台", version="stage1+")
+
+
+# Local-only API guard. The server listens on loopback with no auth, so without
+# this any web page the user visits could POST /api/quit, upload files or start
+# paid LLM jobs (simple form posts skip CORS preflight), and a DNS-rebinding
+# page could read responses back.
+_LOOPBACK_NAMES = {"127.0.0.1", "localhost", "[::1]", "::1"}
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _hostname(hostport: str) -> str:
+    hostport = (hostport or "").strip().lower()
+    if hostport.startswith("["):
+        return hostport.split("]", 1)[0] + "]"
+    return hostport.rsplit(":", 1)[0] if hostport.count(":") == 1 else hostport
+
+
+@app.middleware("http")
+async def _local_origin_guard(request: Request, call_next: Any) -> Any:
+    bind_host = os.getenv("ET_HOST", "127.0.0.1").strip().lower()
+    host_hdr = request.headers.get("host", "")
+    # DNS rebinding: when bound to loopback, only loopback Host names are ours.
+    if bind_host in _LOOPBACK_NAMES and _hostname(host_hdr) not in _LOOPBACK_NAMES:
+        return JSONResponse({"detail": "forbidden host"}, status_code=403)
+    if request.method not in _SAFE_METHODS:
+        origin = request.headers.get("origin")
+        if origin is not None:
+            from urllib.parse import urlsplit
+            o = urlsplit(origin)
+            if origin == "null" or o.netloc.lower() != host_hdr.strip().lower():
+                return JSONResponse({"detail": "cross-origin request refused"},
+                                    status_code=403)
+    return await call_next(request)
 # Contract v1 §3: PDF OCR runtime management routes (/api/pdf-ocr/runtime*).
 if getattr(pdf_ocr_runtime, "router", None) is not None:
     app.include_router(pdf_ocr_runtime.router)
@@ -285,7 +318,13 @@ def get_connection() -> dict[str, Any]:
 
 @app.post("/api/connection")
 def set_connection(payload: ConnectionPayload) -> dict[str, Any]:
-    connections.save(payload.dict())
+    data = payload.dict()
+    # Fields the client did not send keep their saved value; otherwise every
+    # save from a UI that omits them would silently wipe them (fallback chain).
+    for key in ("fallback_models", "tiered_enabled", "light_model"):
+        if key not in payload.__fields_set__:
+            data.pop(key, None)
+    connections.save(data)
     return {"ok": True, "config": connections.public_config(), "status": connections.status()}
 
 
@@ -322,6 +361,64 @@ def models(refresh: int = 0) -> dict[str, Any]:
 @app.get("/api/models/local")
 def local_models(refresh: int = 0) -> dict[str, Any]:
     return connections.fetch_local_models(force=bool(refresh))
+
+
+# ---------- extra providers, favourite models, strong/light routing ----------
+
+def _provider_hub() -> dict[str, Any]:
+    return {"providers": connections.profiles_public(),
+            "favorites": connections.favorites(),
+            "tiered": connections.tiered()}
+
+
+@app.get("/api/providers")
+def list_providers() -> dict[str, Any]:
+    return _provider_hub()
+
+
+@app.post("/api/providers")
+def upsert_provider(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        row = connections.save_profile(payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "id": row["id"], **_provider_hub()}
+
+
+@app.delete("/api/providers/{pid}")
+def remove_provider(pid: str) -> dict[str, Any]:
+    try:
+        connections.delete_profile(pid)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return {"ok": True, **_provider_hub()}
+
+
+@app.get("/api/providers/{pid}/models")
+def provider_models(pid: str, refresh: int = 0) -> dict[str, Any]:
+    try:
+        return connections.fetch_models(force=bool(refresh), provider_id=pid)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/favorites")
+def set_favorites(payload: dict[str, Any]) -> dict[str, Any]:
+    items = payload.get("favorites")
+    if not isinstance(items, list):
+        raise HTTPException(400, "favorites 必须是列表")
+    connections.save_favorites(items)
+    return {"ok": True, **_provider_hub()}
+
+
+@app.post("/api/tiered")
+def set_tiered(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        connections.save_tiered(payload)
+    except FileNotFoundError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _PIPE_CACHE.clear()  # cached pipelines hold the old strong adapter
+    return {"ok": True, **_provider_hub()}
 
 
 @app.get("/api/local/scan")
@@ -387,13 +484,13 @@ def import_path(req: ImportRequest) -> dict[str, Any]:
 
 
 @app.post("/api/upload")
-async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
+def upload(file: UploadFile = File(...)) -> dict[str, Any]:
     filename = file.filename or ""
     if not formats.detect(filename):
         raise HTTPException(400, f"不支持 {Path(filename).suffix or '(无扩展名)'}；"
                                  f"目前支持：{_supported_hint()}")
     dest = config.UPLOADS_DIR / Path(filename).name
-    dest.write_bytes(await file.read())
+    dest.write_bytes(file.file.read())
     return {"path": str(dest), "filename": file.filename}
 
 
@@ -1991,10 +2088,10 @@ def list_references() -> dict[str, Any]:
 
 
 @app.post("/api/references/upload")
-async def upload_reference(file: UploadFile = File(...),
+def upload_reference(file: UploadFile = File(...),
                            source_lang: str = Form(""),
                            target_lang: str = Form("")) -> dict[str, Any]:
-    content = await file.read()
+    content = file.file.read()
     try:
         return references.upload(file.filename or "", content,
                                  target_lang=target_lang or config.TARGET_LANGUAGE)
@@ -2112,14 +2209,14 @@ def studio_list() -> dict[str, Any]:
 
 
 @app.post("/api/template-studio/analyze")
-async def studio_analyze(reference: UploadFile = File(...),
+def studio_analyze(reference: UploadFile = File(...),
                          original: UploadFile | None = File(None),
                          name: str = Form(""), book_id: str = Form(""),
                          use_model: bool = Form(True),
                          level: str = Form("standard"),
                          source_lang: str = Form(""),
                          target_lang: str = Form("")) -> dict[str, Any]:
-    ref_bytes = await reference.read()
+    ref_bytes = reference.file.read()
     try:
         up = references.upload(reference.filename or "reference.epub", ref_bytes,
                                require_samples=False,
@@ -2132,7 +2229,7 @@ async def studio_analyze(reference: UploadFile = File(...),
     try:
         if original is not None and (original.filename or ""):
             tmp_original = _studio_tmp(original.filename or "original.epub")
-            tmp_original.write_bytes(await original.read())
+            tmp_original.write_bytes(original.file.read())
         adapter = get_adapter() if use_model else None
         session = studio.analyze(ref_path, tmp_original, book_id=book_id,
                                  adapter=adapter, name=name,
@@ -2147,7 +2244,7 @@ async def studio_analyze(reference: UploadFile = File(...),
 
 
 @app.post("/api/template-studio/analyze-batch")
-async def studio_analyze_batch(references: list[UploadFile] = File(...),
+def studio_analyze_batch(references: list[UploadFile] = File(...),
                                originals: list[UploadFile] | None = File(None),
                                original_map: str = Form(""),
                                name: str = Form(""),
@@ -2161,13 +2258,13 @@ async def studio_analyze_batch(references: list[UploadFile] = File(...),
         refs: list[Path] = []
         for upload in references:
             path = _studio_tmp(upload.filename or "reference.epub")
-            path.write_bytes(await upload.read())
+            path.write_bytes(upload.file.read())
             tmp_files.append(path)
             refs.append(path)
         origs: list[Path] = []
         for upload in (originals or []):
             path = _studio_tmp(upload.filename or "original.epub")
-            path.write_bytes(await upload.read())
+            path.write_bytes(upload.file.read())
             tmp_files.append(path)
             origs.append(path)
         mapping: list[int] = []
@@ -2196,7 +2293,7 @@ async def studio_analyze_batch(references: list[UploadFile] = File(...),
 
 
 @app.post("/api/template-studio/analyze-groups")
-async def studio_analyze_groups(references: list[UploadFile] = File(...),
+def studio_analyze_groups(references: list[UploadFile] = File(...),
                                 originals: list[UploadFile] | None = File(None),
                                 groups: str = Form(""),
                                 name: str = Form(""),
@@ -2214,13 +2311,13 @@ async def studio_analyze_groups(references: list[UploadFile] = File(...),
         refs: list[Path] = []
         for upload in references:
             path = _studio_tmp(upload.filename or "reference.epub")
-            path.write_bytes(await upload.read())
+            path.write_bytes(upload.file.read())
             tmp_files.append(path)
             refs.append(path)
         origs: list[Path] = []
         for upload in (originals or []):
             path = _studio_tmp(upload.filename or "original.epub")
-            path.write_bytes(await upload.read())
+            path.write_bytes(upload.file.read())
             tmp_files.append(path)
             origs.append(path)
         try:
@@ -2271,7 +2368,7 @@ def template_queue() -> dict[str, Any]:
 
 
 @app.post("/api/template-studio/queue")
-async def enqueue_template(references: list[UploadFile] = File(...),
+def enqueue_template(references: list[UploadFile] = File(...),
                            originals: list[UploadFile] | None = File(None),
                            groups: str = Form(""),
                            name: str = Form(""),
@@ -2287,13 +2384,13 @@ async def enqueue_template(references: list[UploadFile] = File(...),
         refs: list[Path] = []
         for upload in references:
             path = _studio_tmp(upload.filename or "reference.epub")
-            path.write_bytes(await upload.read())
+            path.write_bytes(upload.file.read())
             tmp_files.append(path)
             refs.append(path)
         origs: list[Path] = []
         for upload in (originals or []):
             path = _studio_tmp(upload.filename or "original.epub")
-            path.write_bytes(await upload.read())
+            path.write_bytes(upload.file.read())
             tmp_files.append(path)
             origs.append(path)
         try:
@@ -2477,11 +2574,11 @@ def _align_payload(book_id: str, ref_id: str, scope: str, limit: int) -> dict[st
 
 
 @app.post("/api/books/{book_id}/parallel/align")
-async def parallel_align_upload(book_id: str, file: UploadFile = File(...),
+def parallel_align_upload(book_id: str, file: UploadFile = File(...),
                                 scope: str = "untranslated", limit: int = 400) -> dict[str, Any]:
     """Upload a Chinese edition of this book and preview the alignment."""
     store.load_manuscript(book_id)
-    content = await file.read()
+    content = file.file.read()
     try:
         up = references.upload(file.filename or "", content, require_samples=False)
     except (ValueError, OSError) as exc:

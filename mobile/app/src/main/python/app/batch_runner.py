@@ -240,8 +240,13 @@ class DynamicBatchController:
         *,
         initial_target_chars: int = batching.INITIAL_TARGET_CHARS,
         max_segs: int = batching.HARD_MAX_SEGS,
+        tier_of: Any = None,
     ) -> None:
         self._lock = threading.RLock()
+        # Optional unit -> "strong"/"light" routing. Batches never mix tiers:
+        # a pulled batch is cut at the first tier change and the rest goes
+        # back to the front of its queue.
+        self.tier_of = tier_of
         self.target_chars = max(
             batching.MIN_TARGET_CHARS,
             min(batching.MAX_TARGET_CHARS, int(initial_target_chars)),
@@ -269,6 +274,8 @@ class DynamicBatchController:
                     max_segs=min(self.max_segs, len(chunk)),
                     blocked=self.blocked,
                 )
+                group, back = self._split_by_tier(group)
+                rest = back + rest
                 if rest:
                     self._bisect_front.appendleft(rest)
                 return group
@@ -280,8 +287,23 @@ class DynamicBatchController:
                 max_segs=self.max_segs,
                 blocked=self.blocked,
             )
-            self._main_queue = rest
+            group, back = self._split_by_tier(group)
+            self._main_queue = back + rest
             return group
+
+    def _split_by_tier(self, group: dict[str, Any]) -> tuple[dict[str, Any], list[Unit]]:
+        units = list(group.get("units") or [])
+        if self.tier_of is None or not units:
+            return group, []
+        tier = self.tier_of(units[0])
+        cut = len(units)
+        for i, u in enumerate(units[1:], start=1):
+            if self.tier_of(u) != tier:
+                cut = i
+                break
+        head, back = units[:cut], units[cut:]
+        kind = group.get("kind", "batch") if len(head) >= 2 else "single"
+        return {**group, "kind": kind, "units": head, "tier": tier}, back
 
     def record_success(self) -> None:
         with self._lock:

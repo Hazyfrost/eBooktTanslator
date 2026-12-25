@@ -363,6 +363,7 @@ def _toc_targets(ms: Manuscript) -> dict[str, str]:
 
 def _toc_unit_for_href(ms: Manuscript, nav_path: str, href: str) -> Any | None:
     rel, _sep, _anchor = str(href or "").partition("#")
+    rel = unquote(rel)
     if not rel:
         return None
     base = posixpath.dirname(nav_path)
@@ -457,17 +458,19 @@ def parse_epub(path: Path) -> tuple[Manuscript, dict[str, Any]]:
     title, manifest, spine = _opf_info(opf_root)
     opf_dir = posixpath.dirname(opf_path)
 
+    spine_pos = {sid: n for n, sid in reversed(list(enumerate(spine)))}
     xhtml_docs: list[tuple[str, str, int]] = []
     for i, (mid, href, mtype) in enumerate(manifest):
         if not href:
             continue
+        href = unquote(href)
         full = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else posixpath.normpath(href)
         if full not in entries:
             continue
         if full.endswith(IMAGE_APPENDIX_NAME) or full.endswith(TERMBOOK_APPENDIX_NAME):
             continue  # our own generated appendix is data, never a translation unit
         if "xhtml" in mtype or full.lower().endswith((".xhtml", ".html", ".htm")):
-            order = spine.index(mid) if mid in spine else 1000 + i
+            order = spine_pos.get(mid, 1000 + i)
             xhtml_docs.append((full, mid, order))
     xhtml_docs.sort(key=lambda x: x[2])
 
@@ -928,7 +931,7 @@ def build_epub(ms: Manuscript, out_path: Path, source_epub: Path | None = None,
         for item in opf_root.iter():
             if local(item) != "item" or "nav" not in attr(item, "properties").lower():
                 continue
-            href = attr(item, "href")
+            href = unquote(attr(item, "href"))
             if href:
                 full = (posixpath.normpath(posixpath.join(opf_dir, href))
                         if opf_dir else posixpath.normpath(href))

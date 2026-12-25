@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from . import (batch_runner, batching, chinese, config, connections, context, epub_io, facts, footnotes, foreign, formats,
                glossary, languages, images as image_mod, names, outline, parallel, qa,
+               routing,
                termref, references, rules, script_convert, skill_recall, speed, store, templates,
                termbook, usage)
 try:
@@ -263,6 +264,28 @@ def human_seconds(seconds: float | None) -> str:
     return f"约 {total // 3600} 小时 {(total % 3600) // 60} 分"
 
 
+
+# Word boundaries that treat CJK/fullwidth characters as separators: Python's
+# Unicode ``\w`` matches 汉字, so ``(?<!\w)Marx`` fails on "读了Marx的书".
+_NONCJK_WORD = r"[^\W\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]"
+TERM_LB = r"(?<!" + _NONCJK_WORD + r")"
+TERM_LA = r"(?!" + _NONCJK_WORD + r")"
+_PAREN_SEG_RE = re.compile(r"[（(][^（）()]*[)）]")
+
+
+def _sub_outside_parens(pattern: "re.Pattern[str]", repl: str, text: str) -> tuple[str, int]:
+    """``pattern.subn`` that leaves parenthetical annotations （原词） intact."""
+    out: list[str] = []
+    total = 0
+    pos = 0
+    for m in _PAREN_SEG_RE.finditer(text):
+        part, n = pattern.subn(lambda _m: repl, text[pos:m.start()])
+        out.append(part); out.append(m.group(0)); total += n; pos = m.end()
+    part, n = pattern.subn(lambda _m: repl, text[pos:])
+    out.append(part); total += n
+    return "".join(out), total
+
+
 class _AccountingAdapter:
     """Forward outline calls through the pipeline's usage/speed accounting."""
 
@@ -299,7 +322,7 @@ class Pipeline:
         # The manuscript carries the language so glossary / QA / termbook stay
         # consistent even when they are called outside a Pipeline.
         self.ms.source_language = languages.normalize_code(self.settings.source_language)
-        self.adapter: Adapter = get_adapter(
+        self.adapter: Adapter = self._strong_adapter() or get_adapter(
             self.settings.model, self.settings.vision_model,
             source_language=self.ms.source_language)
         # Stage 2: the generated concordance joins the manual glossary. It is
@@ -392,6 +415,14 @@ class Pipeline:
         self._policy_blocked: list[dict[str, Any]] = []
         self._fallback_model_hits: int = 0
         self._fallback_adapters: dict[str, Any] = {}
+        # Tiered routing (strong/light model). ``_route`` is thread-local so
+        # each worker picks its own adapter without touching shared state.
+        self._route = threading.local()
+        self._tiers: dict[str, str] = {}
+        self._light_model: str = ""
+        self._tier_stats: dict[str, int] = {}
+        self._tier_escalations: int = 0
+        self._light_adapter: Any = None
 
     def _fallback_models(self) -> list[str]:
         """Ordered, deduplicated fallback model names (excluding the active one)."""
@@ -414,6 +445,78 @@ class Pipeline:
             seen.add(name)
             out.append(name)
         return out
+
+    def _log(self, msg: str) -> None:
+        # Called by skill recall and routing; it was referenced but never
+        # defined, so a recall hit raised AttributeError and failed the unit.
+        _LOG.info("[%s] %s", self.ms.book_id, msg)
+
+    def _routing_report(self) -> dict[str, Any]:
+        if not self._tiers:
+            return {"enabled": False}
+        return {"enabled": True, **self._tier_stats,
+                "escalations": self._tier_escalations}
+
+    def _strong_adapter(self) -> Any:
+        """With tiered routing on and a strong model picked (possibly on another
+        provider), that model becomes this pipeline's main adapter, so outline,
+        terms and every non-routed call use it too."""
+        try:
+            cfg = connections.tiered()
+            ref = cfg.get("strong") or {}
+            if not cfg.get("enabled") or not ref.get("model"):
+                return None
+            return get_adapter(ref["model"], self.settings.vision_model,
+                               conn=connections.profile_effective(ref["provider_id"]),
+                               source_language=self.ms.source_language)
+        except Exception as exc:
+            _LOG.warning("strong model unavailable, using main model: %s", exc)
+            return None
+
+    def _ref_adapter(self, ref: dict[str, str]) -> Any:
+        """Adapter for a ``{provider_id, model}`` reference (cached per run)."""
+        pid = ref.get("provider_id") or connections.MAIN_PROVIDER_ID
+        if pid == connections.MAIN_PROVIDER_ID:
+            return self._get_fallback_adapter(ref["model"])
+        key = f"{pid}::{ref['model']}"
+        cached = self._fallback_adapters.get(key)
+        if cached is None:
+            cached = get_adapter(ref["model"], conn=connections.profile_effective(pid),
+                                 source_language=self.settings.source_language)
+            notice = getattr(self.adapter, "notice", None)
+            if notice is not None:
+                cached.notice = notice
+            cached.cancel = getattr(self.adapter, "cancel", None)
+            self._fallback_adapters[key] = cached
+        return cached
+
+    def _setup_routing(self, targets: list[Any]) -> None:
+        """Decide strong/light per unit for this run (0 tokens)."""
+        self._tiers, self._tier_stats, self._light_model = {}, {}, ""
+        self._light_adapter = None
+        try:
+            cfg = connections.tiered()
+        except Exception:
+            return
+        ref = cfg.get("light") or {}
+        light = str(ref.get("model") or "").strip()
+        active = str(getattr(self.adapter, "model", "") or "").strip()
+        if not cfg.get("enabled") or not light or not targets:
+            return
+        if light == active and ref.get("provider_id") == (cfg.get("strong") or {}).get("provider_id"):
+            return
+        try:
+            self._light_adapter = self._ref_adapter(ref)
+        except Exception as exc:
+            _LOG.warning("light model unavailable, routing off: %s", exc)
+            return
+        self._light_model = light
+        self._tiers, self._tier_stats = routing.plan(
+            list(targets), outline_data=self._outline(), glossary=self.items,
+            title_unit_id=str(getattr(self.ms, "title_unit_id", "") or ""))
+        self._tier_stats["strong_model"] = active  # type: ignore[assignment]
+        self._tier_stats["light_model"] = light  # type: ignore[assignment]
+        self._log(f"tiered routing: {self._tier_stats}")
 
     def _get_fallback_adapter(self, model_name: str) -> Any:
         """Return (and cache) an adapter bound to ``model_name``."""
@@ -657,9 +760,10 @@ class Pipeline:
         started = time.monotonic()
         try:
             extra: dict[str, Any] = {}
+            adapter = getattr(self._route, "adapter", None) or self.adapter
             if max_tokens is not None or raw_response:
-                target = getattr(getattr(self.adapter, "inner", self.adapter),
-                                 "complete", self.adapter.complete)
+                target = getattr(getattr(adapter, "inner", adapter),
+                                 "complete", adapter.complete)
                 try:
                     params = inspect.signature(target).parameters.values()
                     names = {p.name for p in params}
@@ -671,7 +775,7 @@ class Pipeline:
                     extra["max_tokens"] = max_tokens
                 if raw_response and (has_var_kw or "raw_response" in names):
                     extra["raw_response"] = True
-            return self.adapter.complete(system, user, purpose, **extra)
+            return adapter.complete(system, user, purpose, **extra)
         except LLMCancelled:
             raise
         except LLMError as exc:
@@ -783,7 +887,9 @@ class Pipeline:
                 result = self._complete(system, user, "revise" if extra_instruction else "translate")
             except LengthTruncatedError:
                 # Capacity, not censorship: retry once with boosted max_tokens.
-                boosted = min(max((2048) * 2, 4096), 16384)
+                # The first call used the provider default (often >=8k), so the
+                # retry must ask for MORE; the adapter clamps to the model cap.
+                boosted = max(8192, min(32768, len(user) * 2))
                 result = self._complete(
                     system, user,
                     "revise" if extra_instruction else "translate",
@@ -1086,7 +1192,17 @@ class Pipeline:
             return complete_fn(prompt, purpose=purpose, max_tokens=max_tokens)
 
         def single_fetch_fn(unit: Any) -> dict[str, Any]:
-            return self._translate_fetch(unit, "", False, bare_context=False)
+            # A unit the batch could not settle is escalated to the strong
+            # model: the light model already had its chance in the batch.
+            prev = getattr(self._route, "adapter", None)
+            if prev is not None:
+                with self._commit_lock:
+                    self._tier_escalations += 1
+            self._route.adapter = None
+            try:
+                return self._translate_fetch(unit, "", False, bare_context=False)
+            finally:
+                self._route.adapter = prev
 
         def on_commit_unit(unit: Any, raw_payload: dict[str, Any]) -> None:
             if "text" in raw_payload:
@@ -1178,6 +1294,19 @@ class Pipeline:
                      local_bisect: bool = False,
                      on_unit_committed: Callable[[Any], None] | None = None) -> dict[str, Any]:
         """Network phase for one work item; safe to run in a worker thread."""
+        tier = group.get("tier") or (self._tiers.get(str(group["units"][0].unit_id))
+                                     if group.get("units") else None)
+        self._route.adapter = (self._light_adapter
+                               if tier == routing.LIGHT and self._light_model else None)
+        try:
+            return self._fetch_group_routed(group, allow_samples, controller,
+                                            local_bisect, on_unit_committed)
+        finally:
+            self._route.adapter = None
+
+    def _fetch_group_routed(self, group: dict[str, Any], allow_samples: bool,
+                            controller: Any, local_bisect: bool,
+                            on_unit_committed: Callable[[Any], None] | None) -> dict[str, Any]:
         units = group["units"]
         if group["kind"] == "batch" and len(units) >= 2:
             return self._translate_batch(
@@ -1342,23 +1471,23 @@ class Pipeline:
                 continue
             source = str(getattr(entry, "source", "") or "").strip()
             target = str(getattr(entry, "target", "") or "").strip()
-            if len(source) < 2 or not target or target in out:
+            if len(source) < 2 or not target:
                 continue
             if not re.search(re.escape(source), unit.source_plain(), re.IGNORECASE):
                 continue
-            pattern = re.compile(r"(?<![\w])" + re.escape(source) + r"(?![\w])",
-                                 re.IGNORECASE)
-            out = pattern.sub(target, out)
+            # Fix EVERY leftover occurrence (not just "target absent"), but keep
+            # （原词） annotations untouched.
+            pattern = re.compile(TERM_LB + re.escape(source) + TERM_LA, re.IGNORECASE)
+            out, _n = _sub_outside_parens(pattern, target, out)
         # A small built-in dictionary covers common political/historical terms
         # that otherwise survive verbatim even when a glossary entry is absent.
         for source, target in core_terms.terms_for_pair(getattr(self.settings, "source_language", "en"), getattr(self.settings, "target_language", "zh-Hans")).items():
-            if not source or target in out:
+            if not source or not target:
                 continue
-            if not re.search(r"(?<![\w])" + re.escape(source) + r"(?![\w])",
-                             unit.source_plain(), re.IGNORECASE):
+            pattern = re.compile(TERM_LB + re.escape(source) + TERM_LA, re.IGNORECASE)
+            if not pattern.search(unit.source_plain()):
                 continue
-            out = re.sub(r"(?<![\w])" + re.escape(source) + r"(?![\w])",
-                         target, out, flags=re.IGNORECASE)
+            out, _n = _sub_outside_parens(pattern, target, out)
         return out
 
     def backfill_person_names(self) -> int:
@@ -1384,16 +1513,16 @@ class Pipeline:
             for row in rows:
                 name = str(row.get("source") or "").strip()
                 target = str(row.get("target") or "").strip()
-                if len(name) < 2 or not target or target in new:
+                if len(name) < 2 or not target:
                     continue
                 if not re.search(re.escape(name), source, re.IGNORECASE):
                     continue
                 escaped = re.escape(name)
-                # Replace bare prose occurrences first; a parenthetical
+                # Replace every bare prose occurrence; a parenthetical
                 # （Karl Marx） is normally the annotation, not the rendering.
-                bare = re.compile(r"(?<![\w（(])" + escaped +
-                                  r"(?![\w）)])(?![’']s\b)", re.IGNORECASE)
-                candidate, hits = bare.subn(target, new)
+                bare = re.compile(TERM_LB + escaped + TERM_LA + r"(?![’']s\b)",
+                                  re.IGNORECASE)
+                candidate, hits = _sub_outside_parens(bare, target, new)
                 if hits:
                     new = candidate
                 if target not in new:
@@ -1910,10 +2039,13 @@ class Pipeline:
                         if (getattr(self.settings, "pack_short_units", True)
                             and not script_only)
                         else 1)
+        self._setup_routing(targets)
         controller = batch_runner.DynamicBatchController(
             targets,
             blocked=set(self.parallel_pairs),
             max_segs=dyn_max_segs,
+            tier_of=((lambda u: self._tiers.get(str(u.unit_id), routing.STRONG))
+                     if self._tiers else None),
         )
 
         try:
@@ -2044,9 +2176,20 @@ class Pipeline:
                             self._concurrency_effective = effective
                             window_cap = max(1, effective)
                 finally:
-                    pool.shutdown(wait=False, cancel_futures=True)
+                    # Drop queued work, interrupt in-flight requests on cancel,
+                    # and WAIT for running workers: they commit units into
+                    # self.ms via on_commit_unit, so flushing while they run
+                    # could serialize a half-mutated manuscript.
+                    if terminal == CANCELLED or (cancel and cancel()):
+                        for _ad in [self.adapter, *self._fallback_adapters.values()]:
+                            try:
+                                _ad.abort()
+                            except Exception:
+                                pass
+                    pool.shutdown(wait=True, cancel_futures=True)
         finally:
-            self._flush()
+            with self._commit_lock:
+                self._flush()
             unit_cache.flush()
 
         if terminal:
@@ -2058,12 +2201,14 @@ class Pipeline:
         task["usage"] = self._usage_stats(task, started, baseline)
         task["policy_blocked_count"] = len(self._policy_blocked)
         task["fallback_model_hits"] = self._fallback_model_hits
+        task["tier_routing"] = self._routing_report()
         self._save(force=True)
         facts.programmatic(self.ms, self.ms.book_id,
                            int(outline.load(self.ms.book_id).get("version", 0)))
         report = qa.run_checks(self.ms, self.items)
         report["policy_blocked_count"] = len(self._policy_blocked)
         report["fallback_model_hits"] = self._fallback_model_hits
+        report["tier_routing"] = self._routing_report()
         diagnostics = self._speed_report(started)
         report["speed_diagnostics"] = diagnostics
         if self._preprocess_stats:
